@@ -1,0 +1,6 @@
+{
+  "name": "Campus Life",
+  "description": "Study • Connect • Explore — An all-in-one college academic platform for notes, important questions, previous-year question papers, and exam preparation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
