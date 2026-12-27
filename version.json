@@ -1,0 +1,13 @@
+{
+  "version": "1.1.0",
+  "buildId": "20261226-autoupdate",
+  "deployedAt": "2026-12-26T08:20:00.000Z",
+  "channel": "production",
+  "releaseNotes": "Simplified Profile & Alerts notification settings, streamlined Exam Hub (Important Questions, PUT PDFs, PYQs), and improved automatic PWA updates for Android.",
+  "changes": [
+    "Improved automatic PWA updates with cache-bypassing Service Worker checks and safer auto-reload",
+    "Consolidated all notification settings exclusively inside the Alerts section",
+    "Streamlined Exam Hub with Important Questions (2 & 7 Marks), PUT Examination PDFs, and PYQ Papers",
+    "Removed duplicate PYQ tabs from Study Materials and fixed stuck form-activity update pauses"
+  ]
+}
