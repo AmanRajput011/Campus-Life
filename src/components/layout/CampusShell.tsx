@@ -21,6 +21,7 @@ import { MascotImage } from '../ui/MascotImage.tsx';
 import { useAuth } from '../../contexts/AuthContext.tsx';
 import { CAMPUS_ASSETS } from '../../lib/assets.ts';
 import { apiRequest } from '../../lib/api.ts';
+import { useNoIndexMeta } from '../../lib/seo.ts';
 import { getProfileScopeKey } from '../../lib/types.ts';
 
 interface SearchResults {
@@ -78,6 +79,7 @@ function getActiveMobileTab(pathname: string): string {
 }
 
 export const CampusShell: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  useNoIndexMeta();
   const { profile, isAdmin, unreadCount, logout, verificationTokenHint } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
@@ -237,6 +239,12 @@ export const CampusShell: React.FC<{ children: React.ReactNode }> = ({ children 
 
       {/* Main Content Area */}
       <div className="flex min-w-0 flex-1 flex-col">
+        <a
+          href="#main-content"
+          className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-[100] focus:rounded-lg focus:bg-[#1454E8] focus:px-4 focus:py-2 focus:text-xs focus:font-bold focus:text-white focus:shadow-lg"
+        >
+          Skip to main content
+        </a>
         {/* Clean Single Top Bar (compact single row on mobile; expands search cleanly when tapped) */}
         <header className="safe-pt sticky top-0 z-30 border-b border-[#102A66]/8 bg-white/95 backdrop-blur-md">
           <div className="flex h-14 items-center justify-between gap-2 px-3 sm:h-16 sm:gap-4 sm:px-6">
@@ -670,7 +678,7 @@ export const CampusShell: React.FC<{ children: React.ReactNode }> = ({ children 
         )}
 
         {/* Main View */}
-        <main className="pb-mobile-nav mx-auto w-full max-w-[1440px] flex-1 px-3 pt-3.5 sm:px-6 sm:pt-5 xl:px-8">
+        <main id="main-content" tabIndex={-1} className="pb-mobile-nav mx-auto w-full max-w-[1440px] flex-1 px-3 pt-3.5 sm:px-6 sm:pt-5 xl:px-8 focus:outline-none">
           {children}
         </main>
       </div>

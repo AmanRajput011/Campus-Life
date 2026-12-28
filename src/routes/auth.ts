@@ -14,6 +14,7 @@ import {
   colleges,
   courses,
   profiles,
+  revokedSessions,
   semesters,
   storedAvatars,
   universities,
@@ -35,9 +36,18 @@ import {
 } from '../lib/auth-security.ts';
 import { notifyUserDirect } from '../lib/push-service.ts';
 import {
+  isEmailDeliveryConfigured,
+  resolvePublicAppUrl,
+  sendPasswordResetEmail,
+  sendVerificationEmail,
+} from '../lib/mailer.ts';
+import { optimizeAvatarImage } from '../lib/image-compress.ts';
+import {
+  FOUNDER_PROTECTED_MESSAGE,
   getAdminLevel,
   getRoleDisplayLabel,
   isAnyAdminRole,
+  isFounderAccount,
   isMainAdminRole,
   resolveEffectivePermissions,
   type AdminPermissions,
@@ -71,6 +81,9 @@ export async function cleanupExpiredAuthRecords(): Promise<void> {
         .update(adminInvitations)
         .set({ status: 'expired' })
         .where(and(eq(adminInvitations.status, 'pending'), lt(adminInvitations.expiresAt, now))),
+      db
+        .delete(revokedSessions)
+        .where(lt(revokedSessions.expiresAt, now)),
     ]);
   } catch (err) {
     console.warn('Expired auth record cleanup skipped:', err instanceof Error ? err.message : 'error');
@@ -212,6 +225,7 @@ export async function serializeProfile(profile: ProfileRow) {
     role: authoritativeRole,
     adminLevel: getAdminLevel(activeRole),
     isMainAdmin: isMainAdminRole(activeRole),
+    isFounder: isFounderAccount(profile),
     accountStatus: (profile.accountStatus || 'active') as 'active' | 'suspended' | 'inactive',
     permissions,
     appointedAt: profile.appointedAt ? new Date(profile.appointedAt).toISOString() : null,
@@ -224,6 +238,17 @@ export async function serializeProfile(profile: ProfileRow) {
     branchId: profile.branchId,
     academicYearId: profile.academicYearId,
     semesterId: profile.semesterId,
+    firstYearGroup:
+      sem[0]?.assignedGroup === 'group_a' || sem[0]?.assignedGroup === 'group_b'
+        ? sem[0].assignedGroup
+        : year[0]?.yearNumber === 1 &&
+            (profile.firstYearGroup === 'group_a' || profile.firstYearGroup === 'group_b')
+          ? profile.firstYearGroup
+          : null,
+    semesterAssignedGroup:
+      sem[0]?.assignedGroup === 'group_a' || sem[0]?.assignedGroup === 'group_b'
+        ? sem[0].assignedGroup
+        : null,
     academicSession: profile.academicSession,
     notificationPrefs: {
       newMaterials: profile.notificationPrefs?.newMaterials ?? true,
@@ -249,6 +274,7 @@ export async function serializeProfile(profile: ProfileRow) {
     branchName: branch[0]?.name || null,
     branchShortName: branch[0]?.shortName || null,
     yearLabel: year[0]?.label || null,
+    yearNumber: year[0]?.yearNumber ?? null,
     semesterLabel: sem[0]?.label || null,
     hasPassword: Boolean(profile.passwordHash),
     createdAt: profile.createdAt ? new Date(profile.createdAt).toISOString() : null,
@@ -346,13 +372,19 @@ router.post('/register', registerRateLimiter, async (req, res) => {
     setSessionCookie(res, sessionToken);
     res.set('Cache-Control', 'no-store');
 
+    const appUrl = resolvePublicAppUrl(req.headers.origin ?? null);
+    const verifyUrl = `${appUrl}/verify-email?token=${encodeURIComponent(rawVerifyToken)}`;
+    const emailResult = await sendVerificationEmail({ to: created.email, verifyUrl });
+
     const exposeDevToken = canExposeDevAuthTokens();
     res.status(201).json({
       profile: await serializeProfile(created),
       sessionToken,
-      verificationNotice: exposeDevToken
-        ? 'Your account is ready. Please verify your email address from your banner or link below.'
-        : 'Your account is ready. Please verify your email address to unlock all account actions.',
+      verificationNotice: emailResult.delivered
+        ? 'Your account is ready. We sent a verification link to your email address.'
+        : exposeDevToken
+          ? 'Your account is ready. Please verify your email address from your banner or link below.'
+          : 'Your account is ready. Please verify your email address to unlock all account actions.',
       ...(exposeDevToken ? { verificationToken: rawVerifyToken } : {}),
     });
   } catch (error) {
@@ -468,7 +500,7 @@ router.post('/google', requireAuth, async (req: AuthRequest, res) => {
   }
 });
 
-router.post('/logout', (req, res) => {
+router.post('/logout', async (req, res) => {
   let token = '';
   const authHeader = req.headers.authorization;
   if (authHeader && authHeader.startsWith('Bearer ')) {
@@ -484,6 +516,19 @@ router.post('/logout', (req, res) => {
     const payload = verifySessionToken(token);
     if (payload) {
       revokeSessionJti(payload.jti, payload.exp);
+      if (payload.jti) {
+        try {
+          await db
+            .insert(revokedSessions)
+            .values({
+              jti: payload.jti,
+              expiresAt: new Date(payload.exp * 1000),
+            })
+            .onConflictDoNothing();
+        } catch (err) {
+          console.warn('Durable session revocation skipped:', err instanceof Error ? err.message : 'error');
+        }
+      }
     }
   }
   clearSessionCookie(res);
@@ -514,6 +559,7 @@ router.get('/role', requireAuth, async (req: AuthRequest, res) => {
     res.json({
       role,
       isAdmin: ADMIN_ROLES.includes(activeRole),
+      isFounder: isFounderAccount(req.profile!),
       adminLevel: getAdminLevel(activeRole),
       accountStatus: req.profile!.accountStatus || 'active',
       permissions,
@@ -548,16 +594,20 @@ router.post('/forgot-password', authRecoveryRateLimiter, async (req, res) => {
         purpose: 'reset_password',
         expiresAt: new Date(Date.now() + 1000 * 60 * 30),
       });
-      // Never expose raw reset tokens in production. Only allow non-production preview fallback
-      // when SMTP is not yet attached and ALLOW_DEV_AUTH_TOKENS is not disabled.
-      if (canExposeDevAuthTokens()) {
+      const appUrl = resolvePublicAppUrl(req.headers.origin ?? null);
+      const resetUrl = `${appUrl}/reset-password?token=${encodeURIComponent(rawToken)}`;
+      if (isEmailDeliveryConfigured()) {
+        await sendPasswordResetEmail({ to: rows[0].email, resetUrl });
+      } else if (canExposeDevAuthTokens()) {
+        // Never expose raw reset tokens in production. Only allow non-production preview fallback
+        // when no email provider is attached and ALLOW_DEV_AUTH_TOKENS is not disabled.
         resetHint = rawToken;
       }
     }
 
     res.set('Cache-Control', 'no-store');
     res.json({
-      message: 'If an email/password account exists for that address, a password reset link is ready.',
+      message: 'If an email/password account exists for that address, a password reset link has been prepared.',
       ...(resetHint ? { resetToken: resetHint, resetNote: 'Direct reset link enabled in non-production preview mode because email delivery is not configured.' } : {}),
     });
   } catch (error) {
@@ -695,12 +745,17 @@ router.post('/resend-verification', authRecoveryRateLimiter, requireAuth, async 
       purpose: 'verify_email',
       expiresAt: new Date(Date.now() + 1000 * 60 * 60 * 24),
     });
+    const appUrl = resolvePublicAppUrl(req.headers.origin ?? null);
+    const verifyUrl = `${appUrl}/verify-email?token=${encodeURIComponent(rawToken)}`;
+    const emailResult = await sendVerificationEmail({ to: profile.email, verifyUrl });
     const exposeDevToken = canExposeDevAuthTokens();
     res.set('Cache-Control', 'no-store');
     res.json({
-      message: exposeDevToken
-        ? 'Verification link generated.'
-        : 'Verification request recorded. Configure SMTP to deliver verification links by email.',
+      message: emailResult.delivered
+        ? 'A new verification link has been sent to your email address.'
+        : exposeDevToken
+          ? 'Verification link generated.'
+          : 'Email delivery is not configured yet. Please contact the administrator.',
       ...(exposeDevToken ? { verificationToken: rawToken } : {}),
     });
   } catch (error) {
@@ -718,6 +773,15 @@ const genderSchema = z.preprocess(
   z.enum(['male', 'female', 'other', 'prefer_not_to_say']).nullable().optional(),
 );
 
+const firstYearGroupSchema = z.preprocess(
+  (val) => {
+    if (val === undefined) return undefined;
+    if (val === null || val === '') return null;
+    return typeof val === 'string' ? val.trim().toLowerCase() : val;
+  },
+  z.enum(['group_a', 'group_b']).nullable().optional(),
+);
+
 const onboardingSchema = z.object({
   fullName: z.string().trim().min(2).max(100),
   gender: genderSchema,
@@ -727,6 +791,7 @@ const onboardingSchema = z.object({
   branchId: z.number().int().positive().nullable().optional(),
   academicYearId: z.number().int().positive(),
   semesterId: z.number().int().positive(),
+  firstYearGroup: firstYearGroupSchema,
   academicSession: z.string().trim().max(30).optional(),
 });
 
@@ -737,6 +802,26 @@ router.put('/onboarding', requireAuth, async (req: AuthRequest, res) => {
       res.status(400).json({ error: parsed.error.issues[0]?.message || 'Please complete all academic fields.' });
       return;
     }
+
+    const [[yearRow], [semRow]] = await Promise.all([
+      db
+        .select({ yearNumber: academicYears.yearNumber })
+        .from(academicYears)
+        .where(eq(academicYears.id, parsed.data.academicYearId))
+        .limit(1),
+      db
+        .select({ assignedGroup: semesters.assignedGroup })
+        .from(semesters)
+        .where(eq(semesters.id, parsed.data.semesterId))
+        .limit(1),
+    ]);
+    const semAssignedGroup =
+      semRow?.assignedGroup === 'group_a' || semRow?.assignedGroup === 'group_b'
+        ? semRow.assignedGroup
+        : null;
+    const effectiveFirstYearGroup =
+      semAssignedGroup ??
+      (yearRow?.yearNumber === 1 ? (parsed.data.firstYearGroup ?? null) : null);
 
     const [updated] = await db
       .update(profiles)
@@ -749,6 +834,7 @@ router.put('/onboarding', requireAuth, async (req: AuthRequest, res) => {
         branchId: parsed.data.branchId ?? null,
         academicYearId: parsed.data.academicYearId,
         semesterId: parsed.data.semesterId,
+        firstYearGroup: effectiveFirstYearGroup,
         academicSession: parsed.data.academicSession || '2025-26',
         onboardingCompleted: true,
         updatedAt: new Date(),
@@ -778,6 +864,7 @@ const profileUpdateSchema = z.object({
   branchId: z.number().int().positive().nullable().optional(),
   academicYearId: z.number().int().positive().nullable().optional(),
   semesterId: z.number().int().positive().nullable().optional(),
+  firstYearGroup: firstYearGroupSchema,
   academicSession: z.string().trim().max(30).optional(),
   notificationPrefs: z
     .object({
@@ -975,6 +1062,50 @@ router.put('/profile', requireAuth, async (req: AuthRequest, res) => {
         }
       : undefined;
 
+    let firstYearGroupUpdate: { firstYearGroup?: 'group_a' | 'group_b' | null } = {};
+    if (academicTouched || parsed.data.firstYearGroup !== undefined) {
+      let effectiveYearNumber: number | null = null;
+      let semAssignedGroup: 'group_a' | 'group_b' | null = null;
+      if (nextSemesterId) {
+        const [semRow] = await db
+          .select({
+            academicYearId: semesters.academicYearId,
+            assignedGroup: semesters.assignedGroup,
+          })
+          .from(semesters)
+          .where(eq(semesters.id, nextSemesterId))
+          .limit(1);
+        semAssignedGroup =
+          semRow?.assignedGroup === 'group_a' || semRow?.assignedGroup === 'group_b'
+            ? semRow.assignedGroup
+            : null;
+        if (semRow?.academicYearId) {
+          const [yrRow] = await db
+            .select({ yearNumber: academicYears.yearNumber })
+            .from(academicYears)
+            .where(eq(academicYears.id, semRow.academicYearId))
+            .limit(1);
+          effectiveYearNumber = yrRow?.yearNumber ?? null;
+        }
+      } else if (nextYearId) {
+        const [yrRow] = await db
+          .select({ yearNumber: academicYears.yearNumber })
+          .from(academicYears)
+          .where(eq(academicYears.id, nextYearId))
+          .limit(1);
+        effectiveYearNumber = yrRow?.yearNumber ?? null;
+      }
+      if (semAssignedGroup) {
+        firstYearGroupUpdate = { firstYearGroup: semAssignedGroup };
+      } else if (effectiveYearNumber !== 1) {
+        firstYearGroupUpdate = { firstYearGroup: null };
+      } else if (parsed.data.firstYearGroup !== undefined) {
+        firstYearGroupUpdate = { firstYearGroup: parsed.data.firstYearGroup };
+      } else {
+        firstYearGroupUpdate = { firstYearGroup: null };
+      }
+    }
+
     const [updated] = await db
       .update(profiles)
       .set({
@@ -987,6 +1118,7 @@ router.put('/profile', requireAuth, async (req: AuthRequest, res) => {
         ...(parsed.data.branchId !== undefined ? { branchId: parsed.data.branchId } : {}),
         ...(parsed.data.academicYearId !== undefined ? { academicYearId: parsed.data.academicYearId } : {}),
         ...(parsed.data.semesterId !== undefined ? { semesterId: parsed.data.semesterId } : {}),
+        ...firstYearGroupUpdate,
         ...(parsed.data.academicSession !== undefined ? { academicSession: parsed.data.academicSession } : {}),
         ...(mergedPrefs !== undefined ? { notificationPrefs: mergedPrefs } : {}),
         updatedAt: new Date(),
@@ -1027,7 +1159,8 @@ router.post('/avatar', requireAuth, (req: AuthRequest, res) => {
         return;
       }
 
-      const filename = `${crypto.randomUUID()}${ext}`;
+      const optimized = await optimizeAvatarImage(file.buffer, file.mimetype);
+      const filename = `${crypto.randomUUID()}${optimized.ext}`;
       const destination = path.resolve(AVATARS_DIR, filename);
       if (!destination.startsWith(AVATARS_DIR + path.sep)) {
         res.status(403).json({ error: 'Invalid destination path.' });
@@ -1038,15 +1171,15 @@ router.post('/avatar', requireAuth, (req: AuthRequest, res) => {
         .insert(storedAvatars)
         .values({
           filename,
-          mimeType: file.mimetype,
-          dataBase64: file.buffer.toString('base64'),
-          sizeBytes: file.buffer.length,
+          mimeType: optimized.mimeType,
+          dataBase64: optimized.buffer.toString('base64'),
+          sizeBytes: optimized.buffer.length,
         })
         .onConflictDoNothing();
 
       try {
         fs.mkdirSync(AVATARS_DIR, { recursive: true });
-        fs.writeFileSync(destination, file.buffer);
+        fs.writeFileSync(destination, optimized.buffer);
       } catch {
         // Disk is only a warm cache; PostgreSQL is the persistent source of truth.
       }
@@ -1241,6 +1374,19 @@ router.delete('/profile', requireAuth, async (req: AuthRequest, res) => {
       return;
     }
     const profile = req.profile!;
+    if (isFounderAccount(profile)) {
+      await logAuditEntry({
+        actorId: profile.id,
+        actorRole: getActiveAccessRole(profile),
+        action: 'access_denied',
+        entityType: 'profile_delete',
+        entityId: profile.id,
+        details: { reason: 'founder_self_delete_blocked' },
+        result: 'denied',
+      });
+      res.status(403).json({ code: 'FOUNDER_PROTECTED', error: FOUNDER_PROTECTED_MESSAGE });
+      return;
+    }
     await removeStoredAvatar(profile.avatarUrl);
     await db.delete(profiles).where(eq(profiles.id, profile.id));
     clearSessionCookie(res);
@@ -1344,8 +1490,8 @@ router.post('/invitations/:id/accept', requireAuth, async (req: AuthRequest, res
       return;
     }
 
-    // Never allow an invitation to downgrade the Main Admin
-    if (current.role === 'super_admin') {
+    // Never allow an invitation to downgrade the Founder or Main Admin
+    if (isFounderAccount(current) || current.role === 'super_admin') {
       res.status(400).json({ error: 'Main Admin account already holds full privileges.' });
       return;
     }

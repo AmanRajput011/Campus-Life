@@ -7,6 +7,7 @@ import {
   Building2,
   ClipboardList,
   Clock,
+  EyeOff,
   FileSpreadsheet,
   FileText,
   Flag,
@@ -50,19 +51,26 @@ import { AdminSidebar, type AdminNavGroup } from '../components/admin/AdminSideb
 import { ConfirmDialog } from '../components/admin/ConfirmDialog.tsx';
 import { useAuth } from '../contexts/AuthContext.tsx';
 import { apiRequest } from '../lib/api.ts';
+import { useNoIndexMeta } from '../lib/seo.ts';
 import {
   getRoleDisplayLabel,
+  hasModuleAccess,
   isAssistantAdminRole,
+  isFounderAccount,
   isMainAdminRole,
   isViceAdminRole,
   resolveEffectivePermissions,
 } from '../lib/rbac.ts';
 import {
   APPROVED_QUESTION_MARKS,
+  FIRST_YEAR_RESOURCE_GROUP_OPTIONS,
   formatUnitLabel,
+  getFirstYearGroupLabel,
   INVALID_QUESTION_MARKS_ERROR,
   isApprovedQuestionMarks,
+  isFirstYearContext,
   type AnnouncementItem,
+  type StudentFirstYearGroup,
   type StudyMaterialItem,
   type SubjectItem,
 } from '../lib/types.ts';
@@ -91,6 +99,7 @@ type AdminTab =
 const SIDEBAR_COLLAPSED_KEY = 'campus-admin-sidebar-collapsed';
 
 export const AdminConsolePage: React.FC = () => {
+  useNoIndexMeta();
   const { profile, academicTree, refreshAcademicTree, logout, showToast } = useAuth();
   const navigate = useNavigate();
 
@@ -117,6 +126,9 @@ export const AdminConsolePage: React.FC = () => {
   const [reports, setReports] = useState<any[]>([]);
   const [users, setUsers] = useState<AdminUserRow[]>([]);
   const [auditLogs, setAuditLogs] = useState<any[]>([]);
+  const [auditClearedAt, setAuditClearedAt] = useState<string | null>(null);
+  const [clearAuditConfirmOpen, setClearAuditConfirmOpen] = useState(false);
+  const [clearingAuditView, setClearingAuditView] = useState(false);
   const [busy, setBusy] = useState(false);
   const [deleteQuestionTarget, setDeleteQuestionTarget] = useState<{ id: number; text: string } | null>(null);
 
@@ -125,6 +137,7 @@ export const AdminConsolePage: React.FC = () => {
   const [qForm, setQForm] = useState({
     subjectId: 0,
     unitId: 0,
+    firstYearGroup: 'group_a' as StudentFirstYearGroup,
     questionText: '',
     marks: 2,
     difficulty: 'medium',
@@ -138,6 +151,7 @@ export const AdminConsolePage: React.FC = () => {
   const [csvText, setCsvText] = useState('');
 
   const isMainAdmin = isMainAdminRole(profile?.role);
+  const isFounder = isFounderAccount(profile);
   const isViceAdmin = isViceAdminRole(profile?.role);
   const isAssistantAdmin = isAssistantAdminRole(profile?.role);
   const isSuperAdmin = isMainAdmin;
@@ -147,11 +161,35 @@ export const AdminConsolePage: React.FC = () => {
     profile?.accountStatus,
   );
   const canManageAdmins = isMainAdmin || isViceAdmin;
-  const canManageStructure = isMainAdmin || (isViceAdmin && effectivePerms.canManageAcademic);
+  const canManagePermissions = isMainAdmin || (isViceAdmin && Boolean(effectivePerms.canManagePermissions));
+  const canViewSyllabus = hasModuleAccess(profile?.role, effectivePerms, 'syllabus', 'view');
+  const canCreateSyllabus = hasModuleAccess(profile?.role, effectivePerms, 'syllabus', 'create');
+  const canEditSyllabus = hasModuleAccess(profile?.role, effectivePerms, 'syllabus', 'edit');
+  const canDeleteSyllabus = hasModuleAccess(profile?.role, effectivePerms, 'syllabus', 'delete');
+  const canViewNotes = hasModuleAccess(profile?.role, effectivePerms, 'notes_materials', 'view');
+  const canCreateNotes = hasModuleAccess(profile?.role, effectivePerms, 'notes_materials', 'create');
+  const canEditNotes = hasModuleAccess(profile?.role, effectivePerms, 'notes_materials', 'edit');
+  const canDeleteNotes = hasModuleAccess(profile?.role, effectivePerms, 'notes_materials', 'delete');
+  const canViewQuestions = hasModuleAccess(profile?.role, effectivePerms, 'important_questions', 'view');
+  const canCreateQuestions = hasModuleAccess(profile?.role, effectivePerms, 'important_questions', 'create');
+  const canEditQuestions = hasModuleAccess(profile?.role, effectivePerms, 'important_questions', 'edit');
+  const canDeleteQuestions = hasModuleAccess(profile?.role, effectivePerms, 'important_questions', 'delete');
+  const canViewPutPdfs = hasModuleAccess(profile?.role, effectivePerms, 'put_pdfs', 'view');
+  const canCreatePutPdfs = hasModuleAccess(profile?.role, effectivePerms, 'put_pdfs', 'create');
+  const canEditPutPdfs = hasModuleAccess(profile?.role, effectivePerms, 'put_pdfs', 'edit');
+  const canDeletePutPdfs = hasModuleAccess(profile?.role, effectivePerms, 'put_pdfs', 'delete');
+  const canViewPyqs = hasModuleAccess(profile?.role, effectivePerms, 'pyq_pdfs', 'view');
+  const canCreatePyqs = hasModuleAccess(profile?.role, effectivePerms, 'pyq_pdfs', 'create');
+  const canEditPyqs = hasModuleAccess(profile?.role, effectivePerms, 'pyq_pdfs', 'edit');
+  const canDeletePyqs = hasModuleAccess(profile?.role, effectivePerms, 'pyq_pdfs', 'delete');
+  const canManageStructure =
+    isMainAdmin || hasModuleAccess(profile?.role, effectivePerms, 'subjects_semesters', 'view');
   const canViewStudents = isMainAdmin || isViceAdmin;
   const canViewAudit = isMainAdmin || isViceAdmin;
   const canViewReports = isMainAdmin || isViceAdmin;
   const canViewSystem = isMainAdmin || isViceAdmin;
+  const hasAnyAcademicTab =
+    canViewSyllabus || canViewNotes || canViewQuestions || canViewPutPdfs || canViewPyqs || canManageStructure;
   const roleLabel = getRoleDisplayLabel(profile?.role);
 
   const toggleSidebarCollapse = () => {
@@ -174,11 +212,29 @@ export const AdminConsolePage: React.FC = () => {
       (tab === 'reports' && !canViewReports) ||
       (tab === 'versions' && !canViewSystem) ||
       (tab === 'system' && !canViewSystem) ||
+      (tab === 'syllabus' && !canViewSyllabus) ||
+      (tab === 'materials' && !canViewNotes) ||
+      (tab === 'questions' && !canViewQuestions) ||
+      (tab === 'put_pdfs' && !canViewPutPdfs) ||
+      (tab === 'pyqs' && !canViewPyqs) ||
       (tab === 'academic' && !canManageStructure)
     ) {
       setTab('overview');
     }
-  }, [tab, canManageAdmins, canViewStudents, canViewAudit, canViewReports, canViewSystem, canManageStructure]);
+  }, [
+    tab,
+    canManageAdmins,
+    canViewStudents,
+    canViewAudit,
+    canViewReports,
+    canViewSystem,
+    canViewSyllabus,
+    canViewNotes,
+    canViewQuestions,
+    canViewPutPdfs,
+    canViewPyqs,
+    canManageStructure,
+  ]);
 
   const loadAll = useCallback(async () => {
     setLoadError(null);
@@ -200,7 +256,7 @@ export const AdminConsolePage: React.FC = () => {
       setAdminActivityOverview(statsRes.adminActivityOverview || []);
       setSubjects(subjRes.subjects || []);
 
-      if (tab === 'syllabus' || tab === 'materials') {
+      if ((tab === 'syllabus' && canViewSyllabus) || (tab === 'materials' && canViewNotes)) {
         const res = await apiRequest<{ materials: StudyMaterialItem[] }>('/api/admin/materials');
         setMaterials(res.materials);
       } else if (tab === 'students' && canViewStudents) {
@@ -209,15 +265,18 @@ export const AdminConsolePage: React.FC = () => {
       } else if (tab === 'announcements') {
         const res = await apiRequest<{ announcements: AnnouncementItem[] }>('/api/admin/announcements');
         setAnnouncements(res.announcements);
-      } else if (tab === 'questions') {
+      } else if (tab === 'questions' && canViewQuestions) {
         const res = await apiRequest<{ questions: any[] }>('/api/admin/questions');
         setQuestions(res.questions);
       } else if (tab === 'reports' && canViewReports) {
         const res = await apiRequest<{ reports: any[] }>('/api/admin/reports');
         setReports(res.reports);
       } else if (tab === 'audit' && canViewAudit) {
-        const res = await apiRequest<{ logs: any[] }>('/api/admin/audit-logs');
+        const res = await apiRequest<{ logs: any[]; activityViewClearedAt?: string | null }>(
+          '/api/admin/audit-logs',
+        );
         setAuditLogs(res.logs);
+        setAuditClearedAt(res.activityViewClearedAt ?? null);
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Unable to load admin data.';
@@ -226,7 +285,7 @@ export const AdminConsolePage: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  }, [tab, canViewStudents, canViewAudit, canViewReports, showToast]);
+  }, [tab, canViewSyllabus, canViewNotes, canViewQuestions, canViewStudents, canViewAudit, canViewReports, showToast]);
 
   useEffect(() => {
     loadAll();
@@ -237,6 +296,26 @@ export const AdminConsolePage: React.FC = () => {
     navigate('/login', { replace: true });
   };
 
+  const handleClearActivityView = async () => {
+    if (!isSuperAdmin) return;
+    setClearingAuditView(true);
+    try {
+      const res = await apiRequest<{ ok: boolean; clearedAt: string; message?: string }>(
+        '/api/admin/audit-logs/clear-view',
+        { method: 'POST' },
+      );
+      setAuditLogs([]);
+      setAuditClearedAt(res.clearedAt || new Date().toISOString());
+      setRecentActivities([]);
+      setClearAuditConfirmOpen(false);
+      showToast(res.message || 'Activity view cleared successfully.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to clear activity view.', 'error');
+    } finally {
+      setClearingAuditView(false);
+    }
+  };
+
   const subjectById = (id: number) => subjects.find((s) => s.id === id);
 
   const resetQuestionForm = () => {
@@ -244,6 +323,7 @@ export const AdminConsolePage: React.FC = () => {
     setQForm({
       subjectId: 0,
       unitId: 0,
+      firstYearGroup: 'group_a',
       questionText: '',
       marks: 2,
       difficulty: 'medium',
@@ -274,6 +354,12 @@ export const AdminConsolePage: React.FC = () => {
         branchId: subj.branchIds && subj.branchIds.length === 1 ? subj.branchIds[0] : null,
         semesterId: subj.semesterId,
         subjectId: subj.id,
+        firstYearGroup: isFirstYearContext({
+          yearNumber: subj.yearNumber ?? null,
+          yearLabel: subj.yearLabel ?? null,
+        })
+          ? qForm.firstYearGroup
+          : 'common',
         unitId: qForm.unitId || null,
         questionText: qForm.questionText.trim(),
         marks: parsedMarks,
@@ -311,6 +397,7 @@ export const AdminConsolePage: React.FC = () => {
     setQForm({
       subjectId: Number(item.subjectId) || 0,
       unitId: Number(item.unitId) || 0,
+      firstYearGroup: item.firstYearGroup === 'group_b' ? 'group_b' : 'group_a',
       questionText: String(item.questionText || ''),
       marks: isApprovedQuestionMarks(Number(item.marks)) ? Number(item.marks) : 2,
       difficulty: item.difficulty === 'easy' || item.difficulty === 'hard' ? item.difficulty : 'medium',
@@ -410,6 +497,12 @@ export const AdminConsolePage: React.FC = () => {
           branchId: subj.branchIds && subj.branchIds.length === 1 ? subj.branchIds[0] : null,
           semesterId: subj.semesterId,
           subjectId: subj.id,
+          firstYearGroup: isFirstYearContext({
+            yearNumber: subj.yearNumber ?? null,
+            yearLabel: subj.yearLabel ?? null,
+          })
+            ? qForm.firstYearGroup
+            : 'common',
           unitId: qForm.unitId || null,
           publicationStatus: qForm.publicationStatus,
           rows,
@@ -451,19 +544,23 @@ export const AdminConsolePage: React.FC = () => {
           },
         ]
       : []),
-    {
-      title: 'Academic Management',
-      items: [
-        { key: 'syllabus', label: 'Syllabus', icon: FileSpreadsheet },
-        { key: 'materials', label: 'Notes & Materials', icon: BookOpen },
-        { key: 'questions', label: 'Important Questions', icon: HelpCircle },
-        { key: 'put_pdfs', label: 'PUT PDF Management', icon: FileText },
-        { key: 'pyqs', label: 'PYQ PDF Management', icon: FileText },
-        ...(canManageStructure
-          ? [{ key: 'academic', label: 'Subjects & Semesters', icon: Building2 }]
-          : []),
-      ],
-    },
+    ...(hasAnyAcademicTab
+      ? [
+          {
+            title: 'Academic Management',
+            items: [
+              ...(canViewSyllabus ? [{ key: 'syllabus', label: 'Syllabus', icon: FileSpreadsheet }] : []),
+              ...(canViewNotes ? [{ key: 'materials', label: 'Notes & Materials', icon: BookOpen }] : []),
+              ...(canViewQuestions ? [{ key: 'questions', label: 'Important Questions', icon: HelpCircle }] : []),
+              ...(canViewPutPdfs ? [{ key: 'put_pdfs', label: 'PUT PDF Management', icon: FileText }] : []),
+              ...(canViewPyqs ? [{ key: 'pyqs', label: 'PYQ PDF Management', icon: FileText }] : []),
+              ...(canManageStructure
+                ? [{ key: 'academic', label: 'Subjects & Semesters', icon: Building2 }]
+                : []),
+            ],
+          },
+        ]
+      : []),
     {
       title: 'Content Management',
       items: [
@@ -604,6 +701,9 @@ export const AdminConsolePage: React.FC = () => {
               {tab === 'management' && canManageAdmins && (
                 <AdminManagementPanel
                   isMainAdmin={isMainAdmin}
+                  isFounder={isFounder}
+                  canManagePermissions={canManagePermissions}
+                  currentPermissions={effectivePerms}
                   currentUserId={profile?.id}
                   showToast={showToast}
                 />
@@ -640,7 +740,7 @@ export const AdminConsolePage: React.FC = () => {
               )}
 
               {tab === 'team' && canViewSystem && (
-                <AdminTeamPanel showToast={showToast} />
+                <AdminTeamPanel isFounder={isFounder} showToast={showToast} />
               )}
 
               {tab === 'system' && canViewSystem && (
@@ -662,22 +762,28 @@ export const AdminConsolePage: React.FC = () => {
                 />
               )}
 
-              {tab === 'syllabus' && (
+              {tab === 'syllabus' && canViewSyllabus && (
                 <AdminSyllabusPanel
                   academicTree={academicTree}
                   subjects={subjects}
                   materials={materials}
                   isMainAdmin={isMainAdmin}
+                  canCreate={canCreateSyllabus}
+                  canEdit={canEditSyllabus}
+                  canDelete={canDeleteSyllabus}
                   onRefresh={loadAll}
                   showToast={showToast}
                 />
               )}
 
-              {tab === 'materials' && (
+              {tab === 'materials' && canViewNotes && (
                 <AdminStudyMaterialsPanel
                   academicTree={academicTree}
                   subjects={subjects}
                   materials={materials}
+                  canCreate={canCreateNotes}
+                  canEdit={canEditNotes}
+                  canDelete={canDeleteNotes}
                   onRefresh={loadAll}
                   showToast={showToast}
                 />
@@ -688,6 +794,7 @@ export const AdminConsolePage: React.FC = () => {
                   users={users}
                   academicTree={academicTree}
                   isSuperAdmin={isSuperAdmin}
+                  isFounder={isFounder}
                   currentUserId={profile?.id}
                   onRefresh={loadAll}
                   showToast={showToast}
@@ -705,32 +812,43 @@ export const AdminConsolePage: React.FC = () => {
                 />
               )}
 
-              {tab === 'put_pdfs' && (
+              {tab === 'put_pdfs' && canViewPutPdfs && (
                 <AdminExamPdfsPanel
                   examCode="PUT"
                   academicTree={academicTree}
                   subjects={subjects}
                   isAssistantAdmin={isAssistantAdmin}
                   currentUserId={profile?.id}
+                  canCreate={canCreatePutPdfs}
+                  canEdit={canEditPutPdfs}
+                  canDelete={canDeletePutPdfs}
                   onRefreshStats={loadAll}
                   showToast={showToast}
                 />
               )}
 
-              {tab === 'pyqs' && (
+              {tab === 'pyqs' && canViewPyqs && (
                 <AdminExamPdfsPanel
                   examCode="PYQ"
                   academicTree={academicTree}
                   subjects={subjects}
                   isAssistantAdmin={isAssistantAdmin}
                   currentUserId={profile?.id}
+                  canCreate={canCreatePyqs}
+                  canEdit={canEditPyqs}
+                  canDelete={canDeletePyqs}
                   onRefreshStats={loadAll}
                   showToast={showToast}
                 />
               )}
 
-              {tab === 'questions' && (() => {
-                const selectedSubjectUnits = subjectById(qForm.subjectId)?.units || [];
+              {tab === 'questions' && canViewQuestions && (() => {
+                const selectedSubjForQ = subjectById(qForm.subjectId);
+                const selectedSubjectUnits = selectedSubjForQ?.units || [];
+                const isFirstYearQ = isFirstYearContext({
+                  yearNumber: selectedSubjForQ?.yearNumber ?? null,
+                  yearLabel: selectedSubjForQ?.yearLabel ?? null,
+                });
                 const approvedQuestions = questions.filter((item) => isApprovedQuestionMarks(Number(item.marks)));
                 const filteredQuestions = approvedQuestions.filter((item) => {
                   if (qFilterMarks && String(item.marks) !== qFilterMarks) return false;
@@ -746,6 +864,7 @@ export const AdminConsolePage: React.FC = () => {
 
                 return (
                   <div className="space-y-5">
+                    {(canCreateQuestions || (editingQuestionId !== null && canEditQuestions)) && (
                     <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
                       <form onSubmit={handleSaveQuestion} className="rounded-xl border border-slate-200 bg-white p-5 space-y-3">
                         <div className="flex items-center justify-between gap-2">
@@ -766,7 +885,16 @@ export const AdminConsolePage: React.FC = () => {
                           <select
                             required
                             value={qForm.subjectId}
-                            onChange={(e) => setQForm((p) => ({ ...p, subjectId: Number(e.target.value), unitId: 0 }))}
+                            onChange={(e) => {
+                              const nextId = Number(e.target.value);
+                              const nextSubj = subjectById(nextId);
+                              setQForm((p) => ({
+                                ...p,
+                                subjectId: nextId,
+                                unitId: 0,
+                                firstYearGroup: nextSubj?.firstYearGroup === 'group_b' ? 'group_b' : 'group_a',
+                              }));
+                            }}
                             className="h-9 w-full rounded-lg border border-slate-200 bg-white px-3 text-xs"
                           >
                             <option value={0}>Select Subject...</option>
@@ -786,7 +914,7 @@ export const AdminConsolePage: React.FC = () => {
                             ))}
                           </select>
                         </div>
-                        <div className="grid grid-cols-1 gap-2">
+                        <div className={`grid grid-cols-1 gap-2 ${isFirstYearQ ? 'sm:grid-cols-2' : ''}`}>
                           <select
                             value={qForm.publicationStatus}
                             onChange={(e) => setQForm((p) => ({ ...p, publicationStatus: e.target.value }))}
@@ -797,6 +925,25 @@ export const AdminConsolePage: React.FC = () => {
                             <option value="draft">Draft</option>
                             <option value="archived">Archived</option>
                           </select>
+                          {isFirstYearQ && (
+                            <select
+                              aria-label="1st-Year Student Group"
+                              value={qForm.firstYearGroup}
+                              onChange={(e) =>
+                                setQForm((p) => ({
+                                  ...p,
+                                  firstYearGroup: e.target.value as StudentFirstYearGroup,
+                                }))
+                              }
+                              className="h-9 w-full rounded-lg border border-[#1454E8]/35 bg-[#EAF2FF]/50 px-3 text-xs font-semibold text-[#102A66]"
+                            >
+                              {FIRST_YEAR_RESOURCE_GROUP_OPTIONS.map((opt) => (
+                                <option key={opt.value} value={opt.value}>
+                                  1st-Year: {opt.label}
+                                </option>
+                              ))}
+                            </select>
+                          )}
                         </div>
                         <textarea
                           required
@@ -855,6 +1002,7 @@ export const AdminConsolePage: React.FC = () => {
                         </button>
                       </form>
 
+                      {canCreateQuestions && (
                       <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-3">
                         <h2 className="font-heading text-sm font-bold text-[#102A66]">Bulk Import Questions</h2>
                         <p className="text-xs text-slate-500">
@@ -883,7 +1031,9 @@ export const AdminConsolePage: React.FC = () => {
                           </div>
                         </div>
                       </div>
+                      )}
                     </div>
+                    )}
 
                     {/* Managed Questions List */}
                     <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
@@ -936,11 +1086,13 @@ export const AdminConsolePage: React.FC = () => {
                                   ? 'bg-amber-50 text-amber-800 border-amber-200'
                                   : 'bg-slate-100 text-slate-600 border-slate-200';
                             const canEditItem =
-                              !isAssistantAdmin ||
-                              (item.createdById === profile?.id && statusVal !== 'published');
+                              canEditQuestions &&
+                              (!isAssistantAdmin ||
+                                (item.createdById === profile?.id && statusVal !== 'published'));
                             const canDeleteItem =
-                              !isAssistantAdmin ||
-                              (item.createdById === profile?.id && statusVal !== 'published');
+                              canDeleteQuestions &&
+                              (!isAssistantAdmin ||
+                                (item.createdById === profile?.id && statusVal !== 'published'));
                             return (
                               <div key={item.id} className="flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-start sm:justify-between">
                                 <div className="min-w-0 flex-1 space-y-1">
@@ -952,6 +1104,14 @@ export const AdminConsolePage: React.FC = () => {
                                       <>
                                         <span aria-hidden="true">·</span>
                                         <span className="font-medium text-slate-700">{item.subjectCode}</span>
+                                      </>
+                                    )}
+                                    {item.yearNumber === 1 && getFirstYearGroupLabel(item.firstYearGroup) && (
+                                      <>
+                                        <span aria-hidden="true">·</span>
+                                        <span className="font-semibold text-[#1454E8]">
+                                          {getFirstYearGroupLabel(item.firstYearGroup)}
+                                        </span>
                                       </>
                                     )}
                                     {(item.unitNumber || item.unitTitle) && (
@@ -1073,25 +1233,49 @@ export const AdminConsolePage: React.FC = () => {
 
               {tab === 'audit' && canViewAudit && (
                 <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-5 py-3.5">
-                    <div>
+                  <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-slate-200 px-4 py-3.5 sm:px-5">
+                    <div className="min-w-0">
                       <h2 className="font-heading text-sm font-bold text-[#102A66]">
                         Immutable Admin Activity Logs
                       </h2>
                       <p className="mt-0.5 text-[11px] text-slate-500">
                         {isMainAdmin
-                          ? 'Full append-only audit trail across all admins.'
+                          ? auditClearedAt
+                            ? `Showing activities recorded after ${new Date(auditClearedAt).toLocaleString()}.`
+                            : 'Full append-only audit trail across all admins.'
                           : 'Scoped append-only activity log for your actions and Assistant Admins.'}
                       </p>
                     </div>
-                    <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-slate-600">
-                      Read-Only · Append-Only
-                    </span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-slate-600">
+                        Read-Only · Append-Only
+                      </span>
+                      {isSuperAdmin && (
+                        <button
+                          type="button"
+                          onClick={() => setClearAuditConfirmOpen(true)}
+                          disabled={clearingAuditView}
+                          className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 text-[11px] font-semibold text-[#102A66] transition hover:border-[#1454E8]/40 hover:bg-[#EAF2FF] hover:text-[#1454E8] disabled:opacity-60 cursor-pointer whitespace-nowrap"
+                        >
+                          <EyeOff className="h-3.5 w-3.5 shrink-0" />
+                          <span>Clear Activity View</span>
+                        </button>
+                      )}
+                    </div>
                   </div>
                   {auditLogs.length === 0 ? (
-                    <p className="px-5 py-8 text-center text-xs text-slate-500">
-                      No administrative actions recorded yet.
-                    </p>
+                    <div className="px-5 py-8 text-center">
+                      <p className="text-xs font-medium text-slate-600">
+                        {isSuperAdmin && auditClearedAt
+                          ? 'No new administrative actions since you cleared your view.'
+                          : 'No administrative actions recorded yet.'}
+                      </p>
+                      {isSuperAdmin && auditClearedAt && (
+                        <p className="mt-1 text-[11px] text-slate-400">
+                          All original database audit records remain preserved and immutable.
+                        </p>
+                      )}
+                    </div>
                   ) : (
                     <div className="divide-y divide-slate-100 text-xs">
                       {auditLogs.map((l) => {
@@ -1152,6 +1336,19 @@ export const AdminConsolePage: React.FC = () => {
         onConfirm={confirmDeleteQuestion}
         onCancel={() => setDeleteQuestionTarget(null)}
       />
+
+      {isSuperAdmin && (
+        <ConfirmDialog
+          open={clearAuditConfirmOpen}
+          title="Clear Activity View?"
+          description="This will hide older entries from your activity list only. Original database audit records will NOT be deleted or modified, and only new activities recorded after now will appear in your view."
+          confirmLabel="Clear Activity View"
+          danger={false}
+          busy={clearingAuditView}
+          onConfirm={handleClearActivityView}
+          onCancel={() => setClearAuditConfirmOpen(false)}
+        />
+      )}
     </div>
   );
 };

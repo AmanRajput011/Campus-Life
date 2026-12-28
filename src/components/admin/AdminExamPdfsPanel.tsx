@@ -19,7 +19,15 @@ import {
   downloadAuthenticatedFile,
   isSafeDocumentUrl,
 } from '../../lib/authenticated-file.ts';
-import type { AcademicTree, PyqItem, SubjectItem } from '../../lib/types.ts';
+import {
+  FIRST_YEAR_RESOURCE_GROUP_OPTIONS,
+  getFirstYearGroupLabel,
+  isFirstYearContext,
+  type AcademicTree,
+  type StudentFirstYearGroup,
+  type PyqItem,
+  type SubjectItem,
+} from '../../lib/types.ts';
 
 interface AdminExamPdfsPanelProps {
   examCode: 'PUT' | 'PYQ';
@@ -27,6 +35,9 @@ interface AdminExamPdfsPanelProps {
   subjects: SubjectItem[];
   isAssistantAdmin: boolean;
   currentUserId?: number;
+  canCreate?: boolean;
+  canEdit?: boolean;
+  canDelete?: boolean;
   onRefreshStats?: () => void;
   showToast: (msg: string, tone?: 'success' | 'error') => void;
 }
@@ -51,6 +62,9 @@ export const AdminExamPdfsPanel: React.FC<AdminExamPdfsPanelProps> = ({
   subjects,
   isAssistantAdmin,
   currentUserId,
+  canCreate = true,
+  canEdit = true,
+  canDelete = true,
   onRefreshStats,
   showToast,
 }) => {
@@ -82,6 +96,7 @@ export const AdminExamPdfsPanel: React.FC<AdminExamPdfsPanelProps> = ({
   const [form, setForm] = useState({
     title: '',
     subjectId: 0,
+    firstYearGroup: 'group_a' as StudentFirstYearGroup,
     examYear: new Date().getFullYear(),
     academicSession: `${new Date().getFullYear() - 1}-${String(new Date().getFullYear()).slice(-2)}`,
     publicationStatus: isAssistantAdmin ? 'pending_review' : 'published',
@@ -134,6 +149,7 @@ export const AdminExamPdfsPanel: React.FC<AdminExamPdfsPanelProps> = ({
       ...p,
       title: '',
       subjectId: 0,
+      firstYearGroup: 'group_a',
       publicationStatus: isAssistantAdmin ? 'pending_review' : 'published',
     }));
   }, [examCode, isAssistantAdmin]);
@@ -145,6 +161,7 @@ export const AdminExamPdfsPanel: React.FC<AdminExamPdfsPanelProps> = ({
     setForm({
       title: '',
       subjectId: 0,
+      firstYearGroup: 'group_a',
       examYear: new Date().getFullYear(),
       academicSession: `${new Date().getFullYear() - 1}-${String(new Date().getFullYear()).slice(-2)}`,
       publicationStatus: isAssistantAdmin ? 'pending_review' : 'published',
@@ -152,6 +169,11 @@ export const AdminExamPdfsPanel: React.FC<AdminExamPdfsPanelProps> = ({
   };
 
   const subjectById = (id: number) => subjects.find((s) => s.id === id);
+  const selectedFormSubject = subjectById(form.subjectId);
+  const isFirstYearForm = isFirstYearContext({
+    yearNumber: selectedFormSubject?.yearNumber ?? null,
+    yearLabel: selectedFormSubject?.yearLabel ?? null,
+  });
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0] || null;
@@ -214,6 +236,12 @@ export const AdminExamPdfsPanel: React.FC<AdminExamPdfsPanelProps> = ({
         branchId: subj.branchIds && subj.branchIds.length === 1 ? subj.branchIds[0] : null,
         semesterId: subj.semesterId,
         subjectId: subj.id,
+        firstYearGroup: isFirstYearContext({
+          yearNumber: subj.yearNumber ?? null,
+          yearLabel: subj.yearLabel ?? null,
+        })
+          ? form.firstYearGroup
+          : 'common',
         examinationTypeId: targetExamTypeId,
         examYear: Number(form.examYear),
         academicSession: form.academicSession.trim(),
@@ -256,6 +284,7 @@ export const AdminExamPdfsPanel: React.FC<AdminExamPdfsPanelProps> = ({
     setForm({
       title: paper.title || '',
       subjectId: paper.subjectId || 0,
+      firstYearGroup: paper.firstYearGroup === 'group_b' ? 'group_b' : 'group_a',
       examYear: paper.examYear || new Date().getFullYear(),
       academicSession: paper.academicSession || '',
       publicationStatus: paper.publicationStatus || 'draft',
@@ -332,6 +361,7 @@ export const AdminExamPdfsPanel: React.FC<AdminExamPdfsPanelProps> = ({
           </span>
         </div>
 
+        {(canCreate || (editingId !== null && canEdit)) && (
         <form onSubmit={handleSubmit} className="mt-4 space-y-3">
           <div className="flex items-center justify-between">
             <h3 className="text-xs font-bold uppercase tracking-wide text-slate-600">
@@ -352,7 +382,15 @@ export const AdminExamPdfsPanel: React.FC<AdminExamPdfsPanelProps> = ({
             <select
               required
               value={form.subjectId}
-              onChange={(e) => setForm((p) => ({ ...p, subjectId: Number(e.target.value) }))}
+              onChange={(e) => {
+                const nextId = Number(e.target.value);
+                const nextSubj = subjectById(nextId);
+                setForm((p) => ({
+                  ...p,
+                  subjectId: nextId,
+                  firstYearGroup: nextSubj?.firstYearGroup === 'group_b' ? 'group_b' : 'group_a',
+                }));
+              }}
               className="h-9 rounded-lg border border-slate-200 bg-white px-3 text-xs"
             >
               <option value={0}>Select Subject (auto-sets semester)...</option>
@@ -402,6 +440,23 @@ export const AdminExamPdfsPanel: React.FC<AdminExamPdfsPanelProps> = ({
               <option value="archived">Archived</option>
             </select>
 
+            {isFirstYearForm && (
+              <select
+                aria-label="1st-Year Student Group"
+                value={form.firstYearGroup}
+                onChange={(e) =>
+                  setForm((p) => ({ ...p, firstYearGroup: e.target.value as StudentFirstYearGroup }))
+                }
+                className="h-9 rounded-lg border border-[#1454E8]/35 bg-[#EAF2FF]/50 px-3 text-xs font-semibold text-[#102A66]"
+              >
+                {FIRST_YEAR_RESOURCE_GROUP_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    1st-Year: {opt.label}
+                  </option>
+                ))}
+              </select>
+            )}
+
             <label className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-lg border border-dashed border-[#1454E8]/45 bg-[#EAF2FF]/60 px-3.5 text-xs font-semibold text-[#1454E8] hover:bg-[#EAF2FF]">
               <Upload className="h-3.5 w-3.5" />
               <span className="max-w-[200px] truncate">
@@ -435,6 +490,7 @@ export const AdminExamPdfsPanel: React.FC<AdminExamPdfsPanelProps> = ({
             </p>
           )}
         </form>
+        )}
       </div>
 
       {/* Stored Papers List */}
@@ -517,9 +573,11 @@ export const AdminExamPdfsPanel: React.FC<AdminExamPdfsPanelProps> = ({
                   : statusVal === 'pending_review'
                     ? 'bg-amber-50 text-amber-800 border-amber-200'
                     : 'bg-slate-100 text-slate-600 border-slate-200';
-              const canModify =
+              const ownsOrSenior =
                 !isAssistantAdmin ||
                 (p.uploadedById === currentUserId && statusVal !== 'published');
+              const canModifyEdit = canEdit && ownsOrSenior;
+              const canModifyDelete = canDelete && ownsOrSenior;
               const sizeLabel = formatFileSize(p.fileSizeBytes);
               const Icon = isPut ? FileText : History;
               return (
@@ -539,6 +597,7 @@ export const AdminExamPdfsPanel: React.FC<AdminExamPdfsPanelProps> = ({
                         {p.subjectCode ? `${p.subjectCode} · ` : ''}
                         {p.subjectName || 'Subject'}
                         {p.semesterLabel ? ` · ${p.semesterLabel}` : ''}
+                        {p.yearNumber === 1 && getFirstYearGroupLabel(p.firstYearGroup) ? ` · ${getFirstYearGroupLabel(p.firstYearGroup)}` : ''}
                         {` · ${p.examYear} (${p.academicSession})`}
                         {p.fileName ? ` · ${p.fileName}` : ''}
                         {sizeLabel ? ` (${sizeLabel})` : ''}
@@ -588,7 +647,7 @@ export const AdminExamPdfsPanel: React.FC<AdminExamPdfsPanelProps> = ({
                         </button>
                       </>
                     )}
-                    {!isAssistantAdmin && statusVal !== 'published' && (
+                    {!isAssistantAdmin && canEdit && statusVal !== 'published' && (
                       <button
                         type="button"
                         disabled={busy}
@@ -598,7 +657,7 @@ export const AdminExamPdfsPanel: React.FC<AdminExamPdfsPanelProps> = ({
                         Publish
                       </button>
                     )}
-                    {!isAssistantAdmin && statusVal === 'published' && (
+                    {!isAssistantAdmin && canEdit && statusVal === 'published' && (
                       <button
                         type="button"
                         disabled={busy}
@@ -608,25 +667,25 @@ export const AdminExamPdfsPanel: React.FC<AdminExamPdfsPanelProps> = ({
                         Unpublish
                       </button>
                     )}
-                    {canModify && (
-                      <>
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => handleEdit(p)}
-                          className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-semibold text-[#1454E8] hover:bg-[#EAF2FF] cursor-pointer"
-                        >
-                          <Pencil className="h-3 w-3" /> Edit / Replace
-                        </button>
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => setDeleteTarget({ id: p.id, title: p.title })}
-                          className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-semibold text-red-600 hover:bg-red-50 cursor-pointer"
-                        >
-                          <Trash2 className="h-3 w-3" /> Delete
-                        </button>
-                      </>
+                    {canModifyEdit && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => handleEdit(p)}
+                        className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-semibold text-[#1454E8] hover:bg-[#EAF2FF] cursor-pointer"
+                      >
+                        <Pencil className="h-3 w-3" /> Edit / Replace
+                      </button>
+                    )}
+                    {canModifyDelete && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => setDeleteTarget({ id: p.id, title: p.title })}
+                        className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-semibold text-red-600 hover:bg-red-50 cursor-pointer"
+                      >
+                        <Trash2 className="h-3 w-3" /> Delete
+                      </button>
                     )}
                   </div>
                 </div>

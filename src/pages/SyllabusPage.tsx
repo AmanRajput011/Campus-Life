@@ -22,6 +22,7 @@ import {
 import { CAMPUS_ASSETS } from '../lib/assets.ts';
 import { useAuth } from '../contexts/AuthContext.tsx';
 import {
+  formatSemesterOptionLabel,
   getProfileScopeKey,
   hasCompleteAcademicProfile,
   type StudyMaterialItem,
@@ -210,7 +211,16 @@ export const SyllabusPage: React.FC = () => {
       spanClass: '',
     },
     ...(profile?.semesterLabel
-      ? [{ label: 'Current Semester', value: profile.semesterLabel, spanClass: '' }]
+      ? [
+          {
+            label: 'Current Semester',
+            value: formatSemesterOptionLabel({
+              label: profile.semesterLabel,
+              assignedGroup: profile.semesterAssignedGroup ?? profile.firstYearGroup,
+            }),
+            spanClass: '',
+          },
+        ]
       : []),
   ].filter((item) => Boolean(item.value));
 
@@ -262,7 +272,11 @@ export const SyllabusPage: React.FC = () => {
               </Link>
             </div>
 
-            <dl className="mt-3 grid grid-cols-2 gap-x-3.5 gap-y-2.5 rounded-xl border border-[#E6EEF9] bg-[#F8FAFE] px-3 py-2.5 sm:grid-cols-3 lg:grid-cols-5 sm:px-4">
+            <dl
+              className={`mt-3 grid grid-cols-2 gap-x-3.5 gap-y-2.5 rounded-xl border border-[#E6EEF9] bg-[#F8FAFE] px-3 py-2.5 sm:grid-cols-3 sm:px-4 ${
+                summaryItems.length >= 6 ? 'lg:grid-cols-6' : 'lg:grid-cols-5'
+              }`}
+            >
               {summaryItems.map((item) => (
                 <div key={item.label} className={`min-w-0 ${item.spanClass}`}>
                   <dt className="text-[10px] font-bold uppercase tracking-[0.06em] text-[#5A709A]">

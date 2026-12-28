@@ -24,7 +24,10 @@ import { MascotImage } from '../components/ui/MascotImage.tsx';
 import { useAuth } from '../contexts/AuthContext.tsx';
 import { apiRequest } from '../lib/api.ts';
 import { getWelcomeAvatar } from '../lib/assets.ts';
-import { getProfileScopeKey } from '../lib/types.ts';
+import {
+  formatSemesterOptionLabel,
+  getProfileScopeKey,
+} from '../lib/types.ts';
 
 interface DashboardAnnouncement {
   id: number;
@@ -80,14 +83,23 @@ function formatDegreeBranchLine(profile: {
   branchShortName?: string | null;
   branchName?: string | null;
   yearLabel?: string | null;
+  yearNumber?: number | null;
   semesterLabel?: string | null;
+  firstYearGroup?: string | null;
+  semesterAssignedGroup?: string | null;
 } | null): string {
   if (!profile) return '';
+  const semesterDisplay = profile.semesterLabel
+    ? formatSemesterOptionLabel({
+        label: profile.semesterLabel,
+        assignedGroup: profile.semesterAssignedGroup ?? profile.firstYearGroup,
+      })
+    : null;
   const parts = [
     profile.courseShortName || profile.courseName,
     profile.branchShortName || profile.branchName,
     profile.yearLabel,
-    profile.semesterLabel,
+    semesterDisplay,
   ].filter((v): v is string => Boolean(v && v.trim()));
   return parts.join(' · ');
 }

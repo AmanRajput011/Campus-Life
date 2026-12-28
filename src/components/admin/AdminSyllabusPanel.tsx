@@ -15,8 +15,12 @@ import {
 } from 'lucide-react';
 import { apiRequest, apiUploadFiles } from '../../lib/api.ts';
 import {
+  FIRST_YEAR_RESOURCE_GROUP_OPTIONS,
+  getFirstYearGroupLabel,
   getYearSemesterRangeLabel,
+  isFirstYearContext,
   type AcademicTree,
+  type StudentFirstYearGroup,
   type StudyMaterialItem,
   type SubjectItem,
 } from '../../lib/types.ts';
@@ -28,6 +32,9 @@ interface AdminSyllabusPanelProps {
   subjects: SubjectItem[];
   materials: StudyMaterialItem[];
   isMainAdmin?: boolean;
+  canCreate?: boolean;
+  canEdit?: boolean;
+  canDelete?: boolean;
   onRefresh: () => Promise<void>;
   showToast: (message: string, tone?: 'success' | 'error' | 'info') => void;
 }
@@ -43,17 +50,25 @@ export const AdminSyllabusPanel: React.FC<AdminSyllabusPanelProps> = ({
   academicTree,
   materials,
   isMainAdmin = true,
+  canCreate,
+  canEdit,
+  canDelete,
   onRefresh,
   showToast,
 }) => {
+  const allowCreate = canCreate ?? isMainAdmin;
+  const allowEdit = canEdit ?? isMainAdmin;
+  const allowDelete = canDelete ?? isMainAdmin;
   const defaultUnivId = academicTree?.universities[0]?.id || 0;
   const [editingId, setEditingId] = useState<number | null>(null);
+  const showForm = allowCreate || (editingId !== null && allowEdit);
   const [busy, setBusy] = useState(false);
 
   const [universityId, setUniversityId] = useState<number>(defaultUnivId);
   const [courseId, setCourseId] = useState<number>(0);
   const [academicYearId, setAcademicYearId] = useState<number>(0);
   const [branchId, setBranchId] = useState<number>(0);
+  const [firstYearGroup, setFirstYearGroup] = useState<StudentFirstYearGroup>('group_a');
   const [publicationStatus, setPublicationStatus] = useState<'published' | 'draft'>('published');
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
@@ -109,15 +124,20 @@ export const AdminSyllabusPanel: React.FC<AdminSyllabusPanelProps> = ({
     () => yearsForCourse.find((y) => y.id === academicYearId) || null,
     [yearsForCourse, academicYearId],
   );
+  const isFirstYearSelected = isFirstYearContext({
+    yearNumber: selectedYear?.yearNumber ?? null,
+    yearLabel: selectedYear?.label ?? null,
+  });
 
   const selectedRangeLabel = selectedYear
     ? formatCompactYearRange(selectedYear.yearNumber)
     : 'Semester 3 & 4';
 
-  // Detect if a combined official syllabus already exists for this exact (university, course, branch, year)
+  // Detect if a combined official syllabus already exists for this exact (university, course, branch, year[, 1st-year group])
   const existingCombinedMatch = useMemo(() => {
     if (!universityId || !courseId || !academicYearId) return null;
     const effectiveBranchId = selectedCourse?.hasBranches && branchId > 0 ? branchId : null;
+    const effectiveGroup = isFirstYearSelected ? firstYearGroup : 'common';
     return (
       syllabi.find(
         (s) =>
@@ -125,11 +145,21 @@ export const AdminSyllabusPanel: React.FC<AdminSyllabusPanelProps> = ({
           s.courseId === courseId &&
           (s.academicYearId || 0) === academicYearId &&
           (s.branchId ?? null) === effectiveBranchId &&
+          (isFirstYearSelected ? s.firstYearGroup === effectiveGroup : true) &&
           !s.semesterId &&
           !s.subjectId,
       ) || null
     );
-  }, [syllabi, universityId, courseId, academicYearId, selectedCourse, branchId]);
+  }, [
+    syllabi,
+    universityId,
+    courseId,
+    academicYearId,
+    selectedCourse,
+    branchId,
+    isFirstYearSelected,
+    firstYearGroup,
+  ]);
 
   const resetForm = () => {
     setEditingId(null);
@@ -140,6 +170,7 @@ export const AdminSyllabusPanel: React.FC<AdminSyllabusPanelProps> = ({
     setSelectedFile(null);
     setAcademicYearId(0);
     setBranchId(0);
+    setFirstYearGroup('group_a');
     setPublicationStatus('published');
   };
 
@@ -152,6 +183,7 @@ export const AdminSyllabusPanel: React.FC<AdminSyllabusPanelProps> = ({
     setCourseId(item.courseId);
     setAcademicYearId(item.academicYearId || semObj?.academicYearId || 0);
     setBranchId(item.branchId || 0);
+    setFirstYearGroup(item.firstYearGroup === 'group_b' ? 'group_b' : 'group_a');
     setPublicationStatus(item.publicationStatus === 'published' ? 'published' : 'draft');
     setTitle(item.title);
     setDescription(item.description || '');
@@ -209,6 +241,7 @@ export const AdminSyllabusPanel: React.FC<AdminSyllabusPanelProps> = ({
         academicYearId,
         semesterId: null,
         subjectId: null,
+        firstYearGroup: isFirstYearSelected ? firstYearGroup : 'common',
         unitId: null,
         examinationTypeId: null,
         fileUrl,
@@ -276,16 +309,16 @@ export const AdminSyllabusPanel: React.FC<AdminSyllabusPanelProps> = ({
 
   return (
     <div className="space-y-5">
-      {!isMainAdmin ? (
+      {!showForm ? (
         <div className="flex items-start gap-3 rounded-xl border border-[#DCE5F5] bg-white p-4 text-xs text-[#4A608A]">
           <ShieldCheck className="mt-0.5 h-5 w-5 shrink-0 text-[#1454E8]" />
           <div>
             <div className="font-heading text-sm font-bold text-[#102A66]">
-              Super Admin Access Required
+              View-Only Syllabus Access
             </div>
             <p className="mt-0.5 leading-relaxed">
-              Only the Super Admin can upload, replace, update, or delete the official combined AKTU
-              syllabus PDF. You can still preview published syllabus documents below.
+              Your account can preview uploaded syllabus PDFs below. Ask the Main Admin to enable
+              Add or Edit permission for the Syllabus module to upload or replace files.
             </p>
           </div>
         </div>
@@ -326,6 +359,7 @@ export const AdminSyllabusPanel: React.FC<AdminSyllabusPanelProps> = ({
                   setCourseId(0);
                   setAcademicYearId(0);
                   setBranchId(0);
+                  setFirstYearGroup('group_a');
                 }}
                 className="h-9 w-full rounded-lg border border-slate-200 bg-white px-3 text-xs focus:border-[#1454E8] focus:outline-none"
               >
@@ -347,6 +381,7 @@ export const AdminSyllabusPanel: React.FC<AdminSyllabusPanelProps> = ({
                   setCourseId(Number(e.target.value));
                   setAcademicYearId(0);
                   setBranchId(0);
+                  setFirstYearGroup('group_a');
                 }}
                 className="h-9 w-full rounded-lg border border-slate-200 bg-white px-3 text-xs focus:border-[#1454E8] focus:outline-none"
               >
@@ -366,7 +401,12 @@ export const AdminSyllabusPanel: React.FC<AdminSyllabusPanelProps> = ({
               <select
                 required
                 value={academicYearId}
-                onChange={(e) => setAcademicYearId(Number(e.target.value))}
+                onChange={(e) => {
+                  const nextYrId = Number(e.target.value);
+                  const nextYr = yearsForCourse.find((y) => y.id === nextYrId);
+                  setAcademicYearId(nextYrId);
+                  if (nextYr?.yearNumber !== 1) setFirstYearGroup('group_a');
+                }}
                 className="h-9 w-full rounded-lg border border-slate-200 bg-white px-3 text-xs focus:border-[#1454E8] focus:outline-none"
               >
                 <option value={0}>Select Academic Year</option>
@@ -412,17 +452,40 @@ export const AdminSyllabusPanel: React.FC<AdminSyllabusPanelProps> = ({
             )}
           </div>
 
-          {selectedCourse?.hasBranches && (
-            <div className="max-w-xs">
-              <label className="mb-1 block text-[11px] font-semibold text-slate-600">Visibility</label>
-              <select
-                value={publicationStatus}
-                onChange={(e) => setPublicationStatus(e.target.value as 'published' | 'draft')}
-                className="h-9 w-full rounded-lg border border-slate-200 bg-white px-3 text-xs focus:border-[#1454E8] focus:outline-none"
-              >
-                <option value="published">Published (Visible to Eligible Students)</option>
-                <option value="draft">Draft (Hidden)</option>
-              </select>
+          {(selectedCourse?.hasBranches || isFirstYearSelected) && (
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 max-w-xl">
+              {selectedCourse?.hasBranches && (
+                <div>
+                  <label className="mb-1 block text-[11px] font-semibold text-slate-600">Visibility</label>
+                  <select
+                    value={publicationStatus}
+                    onChange={(e) => setPublicationStatus(e.target.value as 'published' | 'draft')}
+                    className="h-9 w-full rounded-lg border border-slate-200 bg-white px-3 text-xs focus:border-[#1454E8] focus:outline-none"
+                  >
+                    <option value="published">Published (Visible to Eligible Students)</option>
+                    <option value="draft">Draft (Hidden)</option>
+                  </select>
+                </div>
+              )}
+
+              {isFirstYearSelected && (
+                <div>
+                  <label className="mb-1 block text-[11px] font-semibold text-slate-600">
+                    1st-Year Student Group
+                  </label>
+                  <select
+                    value={firstYearGroup}
+                    onChange={(e) => setFirstYearGroup(e.target.value as StudentFirstYearGroup)}
+                    className="h-9 w-full rounded-lg border border-[#1454E8]/35 bg-[#EAF2FF]/50 px-3 text-xs font-semibold text-[#102A66] focus:border-[#1454E8] focus:outline-none"
+                  >
+                    {FIRST_YEAR_RESOURCE_GROUP_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
             </div>
           )}
 
@@ -580,6 +643,7 @@ export const AdminSyllabusPanel: React.FC<AdminSyllabusPanelProps> = ({
                       item.universityShortName,
                       item.courseShortName,
                       item.branchShortName || 'All Branches',
+                      item.yearNumber === 1 ? getFirstYearGroupLabel(item.firstYearGroup) : null,
                     ]
                       .filter(Boolean)
                       .join(' · ')}
@@ -592,35 +656,37 @@ export const AdminSyllabusPanel: React.FC<AdminSyllabusPanelProps> = ({
                     >
                       <Eye className="h-3.5 w-3.5" /> View PDF
                     </button>
-                    {isMainAdmin && (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() => togglePublish(item)}
-                          className="inline-flex h-8 items-center gap-1 rounded-md border border-slate-200 px-2.5 font-semibold text-slate-700 cursor-pointer"
-                        >
-                          {isPublished ? (
-                            <EyeOff className="h-3.5 w-3.5" />
-                          ) : (
-                            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
-                          )}
-                          {isPublished ? 'Hide' : 'Publish'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => startEdit(item)}
-                          className="inline-flex h-8 items-center gap-1 rounded-md border border-[#1454E8]/25 bg-[#EAF2FF]/60 px-2.5 font-semibold text-[#1454E8] cursor-pointer"
-                        >
-                          <Edit3 className="h-3.5 w-3.5" /> Replace
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setDeleteTarget(item)}
-                          className="inline-flex h-8 items-center gap-1 rounded-md border border-red-200 px-2.5 font-semibold text-red-600 cursor-pointer"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" /> Delete
-                        </button>
-                      </>
+                    {isMainAdmin && allowEdit && (
+                      <button
+                        type="button"
+                        onClick={() => togglePublish(item)}
+                        className="inline-flex h-8 items-center gap-1 rounded-md border border-slate-200 px-2.5 font-semibold text-slate-700 cursor-pointer"
+                      >
+                        {isPublished ? (
+                          <EyeOff className="h-3.5 w-3.5" />
+                        ) : (
+                          <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
+                        )}
+                        {isPublished ? 'Hide' : 'Publish'}
+                      </button>
+                    )}
+                    {allowEdit && (
+                      <button
+                        type="button"
+                        onClick={() => startEdit(item)}
+                        className="inline-flex h-8 items-center gap-1 rounded-md border border-[#1454E8]/25 bg-[#EAF2FF]/60 px-2.5 font-semibold text-[#1454E8] cursor-pointer"
+                      >
+                        <Edit3 className="h-3.5 w-3.5" /> Replace
+                      </button>
+                    )}
+                    {allowDelete && (
+                      <button
+                        type="button"
+                        onClick={() => setDeleteTarget(item)}
+                        className="inline-flex h-8 items-center gap-1 rounded-md border border-red-200 px-2.5 font-semibold text-red-600 cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" /> Delete
+                      </button>
                     )}
                   </div>
                 </div>
@@ -677,6 +743,7 @@ export const AdminSyllabusPanel: React.FC<AdminSyllabusPanelProps> = ({
                           item.universityShortName,
                           item.courseShortName,
                           item.branchShortName || 'All Branches',
+                          item.yearNumber === 1 ? getFirstYearGroupLabel(item.firstYearGroup) : null,
                         ]
                           .filter(Boolean)
                           .join(' · ')}
@@ -699,38 +766,40 @@ export const AdminSyllabusPanel: React.FC<AdminSyllabusPanelProps> = ({
                           >
                             <Eye className="h-3.5 w-3.5" /> View
                           </button>
-                          {isMainAdmin && (
-                            <>
-                              <button
-                                type="button"
-                                onClick={() => togglePublish(item)}
-                                className="inline-flex items-center gap-1 rounded-md px-2 py-1 font-semibold text-slate-700 hover:bg-slate-100 cursor-pointer"
-                              >
-                                {isPublished ? (
-                                  <>
-                                    <EyeOff className="h-3.5 w-3.5" /> Hide
-                                  </>
-                                ) : (
-                                  <>
-                                    <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" /> Publish
-                                  </>
-                                )}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => startEdit(item)}
-                                className="inline-flex items-center gap-1 rounded-md px-2 py-1 font-semibold text-[#1454E8] hover:bg-[#EAF2FF] cursor-pointer"
-                              >
-                                <Edit3 className="h-3.5 w-3.5" /> Replace
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setDeleteTarget(item)}
-                                className="inline-flex items-center gap-1 rounded-md px-2 py-1 font-semibold text-red-600 hover:bg-red-50 cursor-pointer"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" /> Delete
-                              </button>
-                            </>
+                          {isMainAdmin && allowEdit && (
+                            <button
+                              type="button"
+                              onClick={() => togglePublish(item)}
+                              className="inline-flex items-center gap-1 rounded-md px-2 py-1 font-semibold text-slate-700 hover:bg-slate-100 cursor-pointer"
+                            >
+                              {isPublished ? (
+                                <>
+                                  <EyeOff className="h-3.5 w-3.5" /> Hide
+                                </>
+                              ) : (
+                                <>
+                                  <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" /> Publish
+                                </>
+                              )}
+                            </button>
+                          )}
+                          {allowEdit && (
+                            <button
+                              type="button"
+                              onClick={() => startEdit(item)}
+                              className="inline-flex items-center gap-1 rounded-md px-2 py-1 font-semibold text-[#1454E8] hover:bg-[#EAF2FF] cursor-pointer"
+                            >
+                              <Edit3 className="h-3.5 w-3.5" /> Replace
+                            </button>
+                          )}
+                          {allowDelete && (
+                            <button
+                              type="button"
+                              onClick={() => setDeleteTarget(item)}
+                              className="inline-flex items-center gap-1 rounded-md px-2 py-1 font-semibold text-red-600 hover:bg-red-50 cursor-pointer"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" /> Delete
+                            </button>
                           )}
                         </div>
                       </td>

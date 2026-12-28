@@ -7,7 +7,12 @@ import { MascotImage } from '../components/ui/MascotImage.tsx';
 import { CAMPUS_ASSETS } from '../lib/assets.ts';
 import { useAuth } from '../contexts/AuthContext.tsx';
 import { apiRequest } from '../lib/api.ts';
-import { GENDER_OPTIONS, type StudentGender, type UserProfile } from '../lib/types.ts';
+import {
+  formatSemesterOptionLabel,
+  GENDER_OPTIONS,
+  type StudentGender,
+  type UserProfile,
+} from '../lib/types.ts';
 
 export const OnboardingPage: React.FC = () => {
   const { profile, academicTree, setProfileState, showToast } = useAuth();
@@ -59,6 +64,11 @@ export const OnboardingPage: React.FC = () => {
     [academicTree, courseId],
   );
 
+  const selectedYear = useMemo(
+    () => yearsForCourse.find((y) => y.id === academicYearId) || null,
+    [yearsForCourse, academicYearId],
+  );
+
   const semsForYear = useMemo(
     () => (academicTree?.semesters || []).filter((s) => s.academicYearId === academicYearId),
     [academicTree, academicYearId],
@@ -105,7 +115,9 @@ export const OnboardingPage: React.FC = () => {
     if (step === 1) return Boolean(universityId);
     if (step === 2) return Boolean(courseId);
     if (step === 3) return !selectedCourse?.hasBranches || Boolean(branchId);
-    if (step === 4) return Boolean(academicYearId && semesterId);
+    if (step === 4) {
+      return Boolean(academicYearId && semesterId);
+    }
     return fullName.trim().length >= 2;
   };
 
@@ -316,7 +328,7 @@ export const OnboardingPage: React.FC = () => {
                           : 'border-[#DCE5F5] bg-white text-[#102A66]'
                       }`}
                     >
-                      {s.label}
+                      {formatSemesterOptionLabel(s)}
                     </button>
                   ))}
                 </div>
@@ -368,7 +380,10 @@ export const OnboardingPage: React.FC = () => {
               </div>
               <div>
                 {academicTree?.academicYears.find((y) => y.id === academicYearId)?.label} ·{' '}
-                {academicTree?.semesters.find((s) => s.id === semesterId)?.label}
+                {(() => {
+                  const sem = academicTree?.semesters.find((s) => s.id === semesterId);
+                  return sem ? formatSemesterOptionLabel(sem) : '';
+                })()}
               </div>
             </div>
           </div>

@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   Bookmark,
   CalendarDays,
@@ -28,10 +28,12 @@ import {
   APPROVED_QUESTION_MARKS,
   filterActiveExamTypes,
   formatAcademicProfileLine,
+  formatSemesterOptionLabel,
   formatUnitLabel,
   getProfileScopeKey,
   hasCompleteAcademicProfile,
   isApprovedQuestionMarks,
+  isFirstYearContext,
   type ExamCoverageItem,
   type ExaminationType,
   type ImportantQuestionItem,
@@ -453,7 +455,7 @@ export const ExamsPage: React.FC = () => {
             <option value="all">All Semesters</option>
             {courseSemesters.map((s) => (
               <option key={s.id} value={String(s.id)}>
-                {s.label}
+                {formatSemesterOptionLabel(s)}
                 {String(s.id) === defaultSemesterId ? ' (Current)' : ''}
               </option>
             ))}
@@ -477,7 +479,14 @@ export const ExamsPage: React.FC = () => {
         <>
           <span className="text-xs text-[#4A608A]">
             Auto-filtered to{' '}
-            <strong className="text-[#102A66]">{profile?.semesterLabel || 'current semester'}</strong>
+            <strong className="text-[#102A66]">
+              {profile?.semesterLabel
+                ? formatSemesterOptionLabel({
+                    label: profile.semesterLabel,
+                    assignedGroup: profile.semesterAssignedGroup ?? profile.firstYearGroup,
+                  })
+                : 'current semester'}
+            </strong>
           </span>
           {courseSemesters.length > 1 && (
             <button
@@ -849,7 +858,7 @@ export const ExamsPage: React.FC = () => {
             ) : questions.length === 0 ? (
               <EmptyState
                 title="No verified 2-mark or 7-mark questions published yet"
-                description="Faculty and administrators can add 2-mark and 7-mark questions from the Admin Console."
+                description="Verified 2-mark and 7-mark questions for your semester will appear here once published."
                 actionLabel={isAdmin ? 'Open Admin Console' : undefined}
                 onAction={isAdmin ? () => navigate('/admin') : undefined}
               />
@@ -959,7 +968,7 @@ export const ExamsPage: React.FC = () => {
             ) : putPapers.length === 0 ? (
               <EmptyState
                 title="No PUT PDF question papers uploaded yet"
-                description="Administrators can upload PUT question paper PDFs from the Admin Console."
+                description="Published PUT question paper PDFs for your semester will appear here once uploaded."
                 actionLabel={isAdmin ? 'Open Admin Console' : undefined}
                 onAction={isAdmin ? () => navigate('/admin') : undefined}
               />

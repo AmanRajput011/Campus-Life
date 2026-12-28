@@ -8,23 +8,34 @@ import {
   EyeOff,
   Heart,
   Loader2,
+  Lock,
   Pencil,
   Plus,
+  Shield,
+  ShieldCheck,
   Trash2,
   Upload,
   Users,
   X,
 } from 'lucide-react';
 import { ConfirmDialog } from './ConfirmDialog.tsx';
-import { apiRequest } from '../../lib/api.ts';
+import { ApiError, apiRequest } from '../../lib/api.ts';
+import {
+  FOUNDER_BADGE_LABEL,
+  FOUNDER_PROTECTED_MESSAGE,
+  FOUNDER_PROTECTED_TITLE,
+  FOUNDER_TITLE,
+} from '../../lib/rbac.ts';
 import {
   TEAM_CONTRIBUTION_SUGGESTIONS,
   TEAM_GROUP_LABELS,
+  type AdminHierarchyMember,
   type TeamMemberGroup,
   type TeamMemberItem,
 } from '../../lib/types.ts';
 
 interface AdminTeamPanelProps {
+  isFounder?: boolean;
   showToast: (message: string, tone?: 'success' | 'error' | 'info') => void;
 }
 
@@ -94,8 +105,9 @@ const AdminAvatarPreview: React.FC<{
   );
 };
 
-export const AdminTeamPanel: React.FC<AdminTeamPanelProps> = ({ showToast }) => {
+export const AdminTeamPanel: React.FC<AdminTeamPanelProps> = ({ isFounder = false, showToast }) => {
   const [members, setMembers] = useState<TeamMemberItem[]>([]);
+  const [adminTeam, setAdminTeam] = useState<AdminHierarchyMember[]>([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [reordering, setReordering] = useState(false);
@@ -105,13 +117,18 @@ export const AdminTeamPanel: React.FC<AdminTeamPanelProps> = ({ showToast }) => 
   const [form, setForm] = useState<TeamFormState>(EMPTY_FORM);
   const [deleteTarget, setDeleteTarget] = useState<TeamMemberItem | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [founderWarningOpen, setFounderWarningOpen] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const loadMembers = useCallback(async () => {
     setLoading(true);
     try {
-      const data = await apiRequest<{ members: TeamMemberItem[] }>('/api/admin/team');
+      const data = await apiRequest<{
+        members: TeamMemberItem[];
+        adminTeam?: AdminHierarchyMember[];
+      }>('/api/admin/team');
       setMembers(Array.isArray(data.members) ? data.members : []);
+      setAdminTeam(Array.isArray(data.adminTeam) ? data.adminTeam : []);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to load team members.', 'error');
     } finally {
@@ -130,6 +147,10 @@ export const AdminTeamPanel: React.FC<AdminTeamPanelProps> = ({ showToast }) => 
   };
 
   const openEditForm = (member: TeamMemberItem) => {
+    if (member.memberGroup === 'founder' && !isFounder) {
+      setFounderWarningOpen(true);
+      return;
+    }
     setEditingId(member.id);
     setForm({
       name: member.name,
@@ -215,6 +236,11 @@ export const AdminTeamPanel: React.FC<AdminTeamPanelProps> = ({ showToast }) => 
       setForm(EMPTY_FORM);
       await loadMembers();
     } catch (err) {
+      if (err instanceof ApiError && err.code === 'FOUNDER_PROTECTED') {
+        setFormOpen(false);
+        setFounderWarningOpen(true);
+        return;
+      }
       showToast(err instanceof Error ? err.message : 'Could not save team member.', 'error');
     } finally {
       setSaving(false);
@@ -222,6 +248,10 @@ export const AdminTeamPanel: React.FC<AdminTeamPanelProps> = ({ showToast }) => 
   };
 
   const handleToggleActive = async (member: TeamMemberItem) => {
+    if (member.memberGroup === 'founder') {
+      setFounderWarningOpen(true);
+      return;
+    }
     try {
       await apiRequest(`/api/admin/team/${member.id}`, {
         method: 'PUT',
@@ -230,6 +260,10 @@ export const AdminTeamPanel: React.FC<AdminTeamPanelProps> = ({ showToast }) => 
       showToast(`${member.name} ${member.isActive ? 'hidden' : 'shown'} on Welcome & Team pages.`);
       await loadMembers();
     } catch (err) {
+      if (err instanceof ApiError && err.code === 'FOUNDER_PROTECTED') {
+        setFounderWarningOpen(true);
+        return;
+      }
       showToast(err instanceof Error ? err.message : 'Could not update visibility.', 'error');
     }
   };
@@ -261,6 +295,11 @@ export const AdminTeamPanel: React.FC<AdminTeamPanelProps> = ({ showToast }) => 
 
   const handleConfirmDelete = async () => {
     if (!deleteTarget) return;
+    if (deleteTarget.memberGroup === 'founder') {
+      setDeleteTarget(null);
+      setFounderWarningOpen(true);
+      return;
+    }
     setDeleting(true);
     try {
       await apiRequest(`/api/admin/team/${deleteTarget.id}`, { method: 'DELETE' });
@@ -268,6 +307,11 @@ export const AdminTeamPanel: React.FC<AdminTeamPanelProps> = ({ showToast }) => 
       setDeleteTarget(null);
       await loadMembers();
     } catch (err) {
+      if (err instanceof ApiError && err.code === 'FOUNDER_PROTECTED') {
+        setDeleteTarget(null);
+        setFounderWarningOpen(true);
+        return;
+      }
       showToast(err instanceof Error ? err.message : 'Could not remove team member.', 'error');
     } finally {
       setDeleting(false);
@@ -356,12 +400,18 @@ export const AdminTeamPanel: React.FC<AdminTeamPanelProps> = ({ showToast }) => 
               <label className="mb-1 block text-xs font-semibold text-[#10234B]">Section Group</label>
               <select
                 value={form.memberGroup}
+                disabled={
+                  editingId !== null &&
+                  members.find((m) => m.id === editingId)?.memberGroup === 'founder'
+                }
                 onChange={(e) =>
                   setForm((p) => ({ ...p, memberGroup: e.target.value as TeamMemberGroup }))
                 }
-                className="h-10 w-full rounded-xl border border-[#DCE5F5] bg-[#F8FAFF] px-3 text-sm text-[#10234B] focus:border-[#1454E8] focus:bg-white focus:outline-none"
+                className="h-10 w-full rounded-xl border border-[#DCE5F5] bg-[#F8FAFF] px-3 text-sm text-[#10234B] focus:border-[#1454E8] focus:bg-white focus:outline-none disabled:bg-slate-100 disabled:text-slate-500"
               >
-                <option value="founder">{TEAM_GROUP_LABELS.founder}</option>
+                {form.memberGroup === 'founder' && (
+                  <option value="founder">{TEAM_GROUP_LABELS.founder}</option>
+                )}
                 <option value="team">{TEAM_GROUP_LABELS.team}</option>
                 <option value="contributor">{TEAM_GROUP_LABELS.contributor}</option>
               </select>
@@ -481,7 +531,83 @@ export const AdminTeamPanel: React.FC<AdminTeamPanelProps> = ({ showToast }) => 
         </form>
       )}
 
-      {/* Team Members List */}
+      {/* Live Administrative Leadership Hierarchy (synced dynamically with Admin Management) */}
+      {!loading && adminTeam.length > 0 && (
+        <section className="space-y-3 rounded-2xl border border-[#DCE5F5] bg-white p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#EDF2FA] pb-3">
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="h-4.5 w-4.5 text-[#1454E8]" />
+              <div>
+                <h3 className="font-heading text-sm font-bold text-[#10234B]">
+                  Administrative Leadership
+                </h3>
+                <p className="text-[11px] text-[#546B94]">
+                  Synced live from Admin Management — separate from Contributors.
+                </p>
+              </div>
+            </div>
+            <span className="font-mono text-xs text-[#546B94] tabular-nums">
+              {adminTeam.length} active
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+            {adminTeam.map((admin) => (
+              <div
+                key={admin.id}
+                className={`flex items-start gap-3 rounded-2xl border p-3.5 ${
+                  admin.isFounder
+                    ? 'border-[#1454E8]/25 bg-gradient-to-br from-[#F5F9FF] to-white'
+                    : 'border-[#DCE5F5] bg-white'
+                }`}
+              >
+                <AdminAvatarPreview
+                  src={admin.avatarUrl || ''}
+                  name={admin.name}
+                  isFounder={admin.isFounder}
+                  className="h-12 w-12 rounded-2xl"
+                />
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="truncate font-heading text-sm font-bold text-[#10234B]">
+                      {admin.name}
+                    </span>
+                    {admin.isFounder && (
+                      <span className="inline-flex items-center gap-1 rounded-md border border-[#1454E8]/30 bg-[#1454E8] px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-white">
+                        <Crown className="h-2.5 w-2.5" />
+                        {FOUNDER_BADGE_LABEL}
+                      </span>
+                    )}
+                    <span className="inline-flex items-center gap-1 rounded-md border border-[#1454E8]/20 bg-[#EAF2FF] px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-[#1454E8]">
+                      {!admin.isFounder && <Shield className="h-2.5 w-2.5" />}
+                      {admin.roleLabel}
+                    </span>
+                  </div>
+                  {admin.isFounder && (
+                    <div className="text-[11px] font-semibold text-[#9A6700]">
+                      {FOUNDER_TITLE}
+                    </div>
+                  )}
+                  {admin.responsibilities && admin.responsibilities.length > 0 && (
+                    <div className="flex flex-wrap gap-1 pt-0.5">
+                      {admin.responsibilities.map((resp) => (
+                        <span
+                          key={resp}
+                          className="rounded-md border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] font-medium text-[#4A608A]"
+                        >
+                          {resp}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* Team Members & Contributors List */}
       {loading ? (
         <div className="flex h-48 flex-col items-center justify-center gap-2 rounded-2xl border border-[#DCE5F5] bg-white text-[#546B94]">
           <Loader2 className="h-6 w-6 animate-spin text-[#1454E8]" />
@@ -494,8 +620,8 @@ export const AdminTeamPanel: React.FC<AdminTeamPanelProps> = ({ showToast }) => 
             No team members yet
           </h3>
           <p className="mt-1 text-xs text-[#546B94]">
-            Add your founder, project team members, and contributors to display them on the
-            Welcome screen and About Us section.
+            Add your project team members and contributors to display them on the Welcome screen,
+            About Us section, and Team page.
           </p>
           <button
             type="button"
@@ -508,7 +634,12 @@ export const AdminTeamPanel: React.FC<AdminTeamPanelProps> = ({ showToast }) => 
         </div>
       ) : (
         <div className="space-y-3">
+          <div className="flex items-center gap-2 px-1 text-xs font-bold uppercase tracking-wider text-[#546B94]">
+            <Heart className="h-3.5 w-3.5 fill-[#FFC83D] text-[#FFC83D]" />
+            <span>Featured Profiles &amp; Contributors</span>
+          </div>
           {members.map((member, index) => {
+            const isRowFounder = member.memberGroup === 'founder';
             const canMoveUp =
               index > 0 && members[index - 1].memberGroup === member.memberGroup;
             const canMoveDown =
@@ -525,63 +656,74 @@ export const AdminTeamPanel: React.FC<AdminTeamPanelProps> = ({ showToast }) => 
                   <AdminAvatarPreview
                     src={member.avatarUrl}
                     name={member.name}
-                    isFounder={member.memberGroup === 'founder'}
+                    isFounder={isRowFounder}
                     className="h-12 w-12 rounded-2xl"
                   />
 
                   <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                       <span className="truncate font-heading text-sm font-bold text-[#10234B]">
                         {member.name}
                       </span>
-                      <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#1454E8]">
-                        {member.memberGroup === 'founder' ? (
-                          <Crown className="h-3 w-3 text-[#C28600]" />
-                        ) : member.memberGroup === 'contributor' ? (
-                          <Heart className="h-3 w-3 text-[#C28600]" />
-                        ) : null}
-                        {TEAM_GROUP_LABELS[member.memberGroup]}
-                      </span>
+                      {isRowFounder ? (
+                        <span className="inline-flex items-center gap-1 rounded-md border border-[#1454E8]/30 bg-[#1454E8] px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-white">
+                          <Crown className="h-2.5 w-2.5" />
+                          {FOUNDER_BADGE_LABEL}
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#1454E8]">
+                          {member.memberGroup === 'contributor' && (
+                            <Heart className="h-3 w-3 text-[#C28600]" />
+                          )}
+                          {TEAM_GROUP_LABELS[member.memberGroup]}
+                        </span>
+                      )}
                       {!member.isActive && (
                         <span className="text-[11px] font-semibold text-slate-500">· Hidden</span>
                       )}
                     </div>
-                    <div className="truncate text-xs font-medium text-[#4A608A]">{member.role}</div>
+                    <div className="truncate text-xs font-medium text-[#4A608A]">
+                      {isRowFounder ? FOUNDER_TITLE : member.role}
+                    </div>
                     <div className="truncate text-xs text-[#6B82AC]">{member.contribution}</div>
                   </div>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-1.5 sm:shrink-0">
-                  <button
-                    type="button"
-                    disabled={!canMoveUp || reordering}
-                    onClick={() => void handleMove(index, 'up')}
-                    aria-label={`Move ${member.name} up`}
-                    className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-[#DCE5F5] bg-white text-[#4A608A] hover:bg-[#EAF2FF] hover:text-[#1454E8] cursor-pointer disabled:opacity-35"
-                  >
-                    <ArrowUp className="h-3.5 w-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!canMoveDown || reordering}
-                    onClick={() => void handleMove(index, 'down')}
-                    aria-label={`Move ${member.name} down`}
-                    className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-[#DCE5F5] bg-white text-[#4A608A] hover:bg-[#EAF2FF] hover:text-[#1454E8] cursor-pointer disabled:opacity-35"
-                  >
-                    <ArrowDown className="h-3.5 w-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleToggleActive(member)}
-                    aria-label={member.isActive ? `Hide ${member.name}` : `Show ${member.name}`}
-                    className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-[#DCE5F5] bg-white text-[#4A608A] hover:bg-[#EAF2FF] hover:text-[#1454E8] cursor-pointer"
-                  >
-                    {member.isActive ? (
-                      <Eye className="h-3.5 w-3.5" />
-                    ) : (
-                      <EyeOff className="h-3.5 w-3.5" />
-                    )}
-                  </button>
+                  {!isRowFounder && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={!canMoveUp || reordering}
+                        onClick={() => void handleMove(index, 'up')}
+                        aria-label={`Move ${member.name} up`}
+                        className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-[#DCE5F5] bg-white text-[#4A608A] hover:bg-[#EAF2FF] hover:text-[#1454E8] cursor-pointer disabled:opacity-35"
+                      >
+                        <ArrowUp className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!canMoveDown || reordering}
+                        onClick={() => void handleMove(index, 'down')}
+                        aria-label={`Move ${member.name} down`}
+                        className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-[#DCE5F5] bg-white text-[#4A608A] hover:bg-[#EAF2FF] hover:text-[#1454E8] cursor-pointer disabled:opacity-35"
+                      >
+                        <ArrowDown className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleToggleActive(member)}
+                        aria-label={member.isActive ? `Hide ${member.name}` : `Show ${member.name}`}
+                        className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-[#DCE5F5] bg-white text-[#4A608A] hover:bg-[#EAF2FF] hover:text-[#1454E8] cursor-pointer"
+                      >
+                        {member.isActive ? (
+                          <Eye className="h-3.5 w-3.5" />
+                        ) : (
+                          <EyeOff className="h-3.5 w-3.5" />
+                        )}
+                      </button>
+                    </>
+                  )}
                   <button
                     type="button"
                     onClick={() => openEditForm(member)}
@@ -591,14 +733,26 @@ export const AdminTeamPanel: React.FC<AdminTeamPanelProps> = ({ showToast }) => 
                     <Pencil className="h-3.5 w-3.5" />
                     <span>Edit</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => setDeleteTarget(member)}
-                    aria-label={`Remove ${member.name}`}
-                    className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-[#DCE5F5] bg-white text-[#546B94] hover:border-rose-200 hover:bg-rose-50 hover:text-rose-600 cursor-pointer"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
+                  {isRowFounder ? (
+                    <button
+                      type="button"
+                      onClick={() => setFounderWarningOpen(true)}
+                      aria-label="Founder profile is protected"
+                      className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-[#1454E8]/25 bg-[#EAF2FF] px-3 text-xs font-semibold text-[#10234B] hover:bg-[#DCE9FF] cursor-pointer"
+                    >
+                      <Lock className="h-3.5 w-3.5 text-[#1454E8]" />
+                      <span>Protected</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setDeleteTarget(member)}
+                      aria-label={`Remove ${member.name}`}
+                      className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-[#DCE5F5] bg-white text-[#546B94] hover:border-rose-200 hover:bg-rose-50 hover:text-rose-600 cursor-pointer"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  )}
                 </div>
               </div>
             );
@@ -618,6 +772,15 @@ export const AdminTeamPanel: React.FC<AdminTeamPanelProps> = ({ showToast }) => 
         busy={deleting}
         onCancel={() => !deleting && setDeleteTarget(null)}
         onConfirm={() => void handleConfirmDelete()}
+      />
+
+      <ConfirmDialog
+        open={founderWarningOpen}
+        infoOnly
+        closeLabel="Close"
+        title={FOUNDER_PROTECTED_TITLE}
+        description={FOUNDER_PROTECTED_MESSAGE}
+        onCancel={() => setFounderWarningOpen(false)}
       />
     </div>
   );

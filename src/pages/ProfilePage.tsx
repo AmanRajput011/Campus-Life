@@ -47,7 +47,11 @@ import {
   saveDisplayPreferences,
   type DisplayPreferences,
 } from '../lib/profile-preferences.ts';
-import type { StudentGender, UserProfile } from '../lib/types.ts';
+import {
+  formatSemesterOptionLabel,
+  type StudentGender,
+  type UserProfile,
+} from '../lib/types.ts';
 
 
 
@@ -152,7 +156,16 @@ export const ProfilePage: React.FC = () => {
       (academicYearId || null) !== (profile.academicYearId || null) ||
       (semesterId || null) !== (profile.semesterId || null)
     );
-  }, [editingAcademic, profile, universityId, collegeId, courseId, branchId, academicYearId, semesterId]);
+  }, [
+    editingAcademic,
+    profile,
+    universityId,
+    collegeId,
+    courseId,
+    branchId,
+    academicYearId,
+    semesterId,
+  ]);
 
   const hasUnsavedChanges = academicDirty;
 
@@ -609,7 +622,13 @@ export const ProfilePage: React.FC = () => {
                     profile.courseShortName
                       ? `${profile.courseShortName}${profile.branchShortName ? ` (${profile.branchShortName})` : ''}`
                       : null,
-                    profile.semesterLabel,
+                    profile.semesterLabel
+                      ? formatSemesterOptionLabel({
+                          label: profile.semesterLabel,
+                          assignedGroup:
+                            profile.semesterAssignedGroup ?? profile.firstYearGroup,
+                        })
+                      : null,
                   ]
                     .filter(Boolean)
                     .join(' · ')}
@@ -766,7 +785,13 @@ export const ProfilePage: React.FC = () => {
                         {t.semester}
                       </dt>
                       <dd className="mt-0.5 text-[13px] font-semibold text-[#1454E8]">
-                        {profile?.semesterLabel || t.notSpecified}
+                        {profile?.semesterLabel
+                          ? formatSemesterOptionLabel({
+                              label: profile.semesterLabel,
+                              assignedGroup:
+                                profile.semesterAssignedGroup ?? profile.firstYearGroup,
+                            })
+                          : t.notSpecified}
                       </dd>
                     </div>
                   </dl>
@@ -879,7 +904,8 @@ export const ProfilePage: React.FC = () => {
                         value={academicYearId}
                         disabled={!courseId}
                         onChange={(e) => {
-                          setAcademicYearId(Number(e.target.value));
+                          const nextYearId = Number(e.target.value);
+                          setAcademicYearId(nextYearId);
                           setSemesterId(0);
                           setAcademicResetHint(t.resetNotice);
                         }}
@@ -908,15 +934,14 @@ export const ProfilePage: React.FC = () => {
                         <option value={0}>Select Semester</option>
                         {semsForYear.map((s) => (
                           <option key={s.id} value={s.id}>
-                            {s.label}
+                            {formatSemesterOptionLabel(s)}
                           </option>
                         ))}
                       </select>
                       {selectedYear && (
                         <p className="mt-1 text-[11px] text-[#4A608A]">
-                          {selectedYear.label} includes Semester{' '}
-                          {selectedYear.yearNumber * 2 - 1} & Semester{' '}
-                          {selectedYear.yearNumber * 2} only.
+                          {selectedYear.label} includes{' '}
+                          {semsForYear.map((s) => formatSemesterOptionLabel(s)).join(' & ')}
                         </p>
                       )}
                     </div>

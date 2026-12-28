@@ -1,45 +1,34 @@
 import React from 'react';
 import { Link } from 'react-router-dom';
-import { ArrowLeft, Heart, Sparkles } from 'lucide-react';
-import { CAMPUS_LOGO_URL } from '../components/ui/BrandLogo.tsx';
+import { Heart, Sparkles } from 'lucide-react';
 import { TeamShowcase } from '../components/team/TeamShowcase.tsx';
-import { useAuth } from '../contexts/AuthContext.tsx';
+import { PublicSiteLayout } from '../components/layout/PublicSiteLayout.tsx';
+import { OFFICIAL_ORG_ID, SITE_NAME, SITE_URL, useSeoMetadata } from '../lib/seo.ts';
 
 export const TeamPage: React.FC = () => {
-  const { profile } = useAuth();
-  const backTarget = profile ? (profile.onboardingCompleted ? '/profile' : '/onboarding') : '/welcome';
-  const backLabel = profile ? 'Back to Profile' : 'Back to Welcome';
+  useSeoMetadata({
+    title: 'Team & Contributors – Campus Life',
+    description:
+      'Meet Aman Rajput (Founder & Developer) and the team and contributors supporting Campus Life, a student-focused academic platform at HCST Mathura.',
+    canonicalPath: '/team',
+    jsonLd: {
+      '@context': 'https://schema.org',
+      '@type': 'AboutPage',
+      name: `${SITE_NAME} Team & Contributors`,
+      url: `${SITE_URL}/team`,
+      mainEntity: {
+        '@id': OFFICIAL_ORG_ID,
+      },
+    },
+  });
 
   return (
-    <div className="min-h-dvh w-full bg-[#F8FAFF] text-[#102A66]">
-      <header className="safe-pt sticky top-0 z-30 border-b border-[#DCE5F5]/80 bg-white/90 backdrop-blur-md">
-        <div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-4 px-4 sm:px-6 lg:px-8">
-          <div className="flex min-w-0 items-center gap-2.5">
-            <img
-              src={CAMPUS_LOGO_URL}
-              alt="Campus Life"
-              className="h-9 w-9 shrink-0 rounded-xl object-cover shadow-sm"
-            />
-            <span className="truncate font-display text-lg font-bold text-[#102A66]">
-              Campus Life
-            </span>
-          </div>
-
-          <Link
-            to={backTarget}
-            className="inline-flex min-h-[44px] items-center gap-1.5 rounded-full border border-[#DCE5F5] bg-white px-4 text-xs font-semibold text-[#102A66] transition hover:bg-[#EAF2FF] hover:text-[#1454E8]"
-          >
-            <ArrowLeft className="h-3.5 w-3.5" />
-            <span>{backLabel}</span>
-          </Link>
-        </div>
-      </header>
-
-      <main className="safe-pb mx-auto max-w-6xl space-y-10 px-4 py-10 sm:px-6 sm:py-14 lg:px-8">
+    <PublicSiteLayout>
+      <div className="space-y-10">
         <section className="space-y-3 text-center sm:text-left">
           <div className="inline-flex items-center gap-1.5 text-xs font-bold tracking-wider text-[#1454E8] uppercase">
             <Sparkles className="h-4 w-4 text-[#FFC83D]" />
-            <span>Our Team & Contributors</span>
+            <span>Our Team &amp; Contributors</span>
           </div>
           <h1 className="font-display text-3xl font-bold tracking-tight text-[#102A66] sm:text-4xl">
             Meet the Team Behind Campus Life
@@ -61,11 +50,23 @@ export const TeamPage: React.FC = () => {
             Thank you to everyone who believed in this vision and helped bring Campus Life to
             reality.
           </p>
-          <p className="mt-4 text-xs font-medium text-white/75">
-            Made with <span aria-label="love">❤️</span> by the Campus Life Team
-          </p>
+          <div className="mt-5 flex flex-wrap justify-center gap-3">
+            <Link
+              to="/founder"
+              className="rounded-full bg-white px-4 py-2 text-xs font-bold text-[#102A66] transition hover:bg-[#EAF2FF]"
+            >
+              Founder Profile
+            </Link>
+            <Link
+              to="/about"
+              className="rounded-full border border-white/30 bg-white/10 px-4 py-2 text-xs font-bold text-white transition hover:bg-white/20"
+            >
+              About Campus Life
+            </Link>
+          </div>
         </section>
-      </main>
-    </div>
+      </div>
+    </PublicSiteLayout>
   );
 };
+

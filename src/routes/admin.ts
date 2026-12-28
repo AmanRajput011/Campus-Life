@@ -3,7 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { Router } from 'express';
 import multer from 'multer';
-import { and, asc, desc, eq, inArray, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, inArray, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db/index.ts';
 import {
@@ -25,6 +25,7 @@ import {
   questionAnswers,
   semesters,
   storedAvatars,
+  storedFiles,
   studyMaterials,
   subjectBranchMappings,
   subjects,
@@ -35,6 +36,7 @@ import {
   userRoles,
 } from '../db/schema.ts';
 import { isValidSafeUrl } from '../lib/auth-security.ts';
+import { optimizeAvatarImage } from '../lib/image-compress.ts';
 import {
   broadcastAnnouncementNotification,
   broadcastMaterialPublishedNotification,
@@ -43,13 +45,23 @@ import {
   sendTestPushToUser,
 } from '../lib/push-service.ts';
 import {
+  ADMIN_MODULES,
+  ALL_ADMIN_ROLES,
+  FOUNDER_PROTECTED_MESSAGE,
+  FOUNDER_TITLE,
+  getAdminLevel,
   getRoleDisplayLabel,
+  hasModuleAccess,
   isAssistantAdminRole,
   isCategoryAllowed,
+  isFounderAccount,
   isMainAdminRole,
   isPendingStatus,
   isViceAdminRole,
+  normalizeRole,
   resolveEffectivePermissions,
+  resolveExamPdfModuleByCode,
+  type AdminModuleKey,
   type AdminPermissions,
 } from '../lib/rbac.ts';
 import {
@@ -65,7 +77,9 @@ import {
   getActiveAccessRole,
   logAuditEntry,
   requireAuth,
+  requireFounder,
   requireMainAdmin,
+  requireModulePermission,
   requirePermission,
   requireRole,
   type AuthRequest,
@@ -151,9 +165,39 @@ router.use('/', adminPlatformRouter);
 router.post(
   '/upload',
   uploadRateLimiter,
-  requirePermission((p) => p.canUploadPdfs, 'You do not have permission to upload documents.'),
+  async (req: AuthRequest, res, next) => {
+    const activeRole = getActiveAccessRole(req.profile!);
+    const perms =
+      req.effectivePermissions ??
+      resolveEffectivePermissions(
+        req.profile!.role,
+        req.profile!.permissions as Partial<AdminPermissions> | null,
+        req.profile!.accountStatus,
+      );
+    const uploadModules: AdminModuleKey[] = ['syllabus', 'notes_materials', 'put_pdfs', 'pyq_pdfs'];
+    const canUpload =
+      isMainAdminRole(activeRole) ||
+      perms.canUploadPdfs ||
+      uploadModules.some(
+        (key) =>
+          hasModuleAccess(activeRole, perms, key, 'create') ||
+          hasModuleAccess(activeRole, perms, key, 'edit'),
+      );
+    if (!canUpload) {
+      await logAuditEntry({
+        actorId: req.profile!.id,
+        actorRole: activeRole,
+        action: 'access_denied',
+        entityType: 'file_upload',
+        result: 'denied',
+      });
+      res.status(403).json({ error: 'You do not have permission to upload documents.' });
+      return;
+    }
+    next();
+  },
   (req: AuthRequest, res) => {
-    upload.array('files', 10)(req, res, (err) => {
+    upload.array('files', 10)(req, res, async (err) => {
       if (err) {
         res.status(400).json({ error: err instanceof Error ? err.message : 'Upload failed.' });
         return;
@@ -164,7 +208,7 @@ router.post(
         return;
       }
 
-      // Validate file signatures before persisting any file to disk
+      // Validate file signatures before persisting any file
       const validated: Array<{ file: Express.Multer.File; ext: string }> = [];
       for (const f of files) {
         const ext = path.extname(f.originalname).toLowerCase();
@@ -184,6 +228,7 @@ router.post(
         mimeType: string;
       }> = [];
       const writtenPaths: string[] = [];
+      const writtenDbKeys: string[] = [];
 
       try {
         for (const { file, ext } of validated) {
@@ -192,8 +237,25 @@ router.post(
           if (!destination.startsWith(UPLOADS_DIR + path.sep)) {
             throw new Error('Invalid destination path.');
           }
-          fs.writeFileSync(destination, file.buffer);
-          writtenPaths.push(destination);
+          // Persist permanently in PostgreSQL so uploaded PDFs survive restarts & redeployments
+          await db
+            .insert(storedFiles)
+            .values({
+              filename: safeName,
+              mimeType: file.mimetype,
+              dataBase64: file.buffer.toString('base64'),
+              sizeBytes: file.size,
+            })
+            .onConflictDoNothing();
+          writtenDbKeys.push(safeName);
+
+          try {
+            fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+            fs.writeFileSync(destination, file.buffer);
+            writtenPaths.push(destination);
+          } catch {
+            // Local disk acts purely as a warm cache; PostgreSQL is authoritative
+          }
           savedFiles.push({
             fileUrl: `/api/files/${safeName}`,
             fileName: path.basename(file.originalname),
@@ -206,6 +268,13 @@ router.post(
         for (const p of writtenPaths) {
           try {
             if (fs.existsSync(p)) fs.unlinkSync(p);
+          } catch {
+            // ignore rollback cleanup error
+          }
+        }
+        if (writtenDbKeys.length > 0) {
+          try {
+            await db.delete(storedFiles).where(inArray(storedFiles.filename, writtenDbKeys));
           } catch {
             // ignore rollback cleanup error
           }
@@ -501,22 +570,28 @@ router.get('/stats', async (req: AuthRequest, res) => {
         .orderBy(desc(announcements.createdAt))
         .limit(5),
       callerIsMain
-        ? db
-            .select({
-              id: auditLogs.id,
-              actorRole: auditLogs.actorRole,
-              action: auditLogs.action,
-              entityType: auditLogs.entityType,
-              entityId: auditLogs.entityId,
-              result: auditLogs.result,
-              createdAt: auditLogs.createdAt,
-              actorName: profiles.fullName,
-              actorEmail: profiles.email,
-            })
-            .from(auditLogs)
-            .leftJoin(profiles, eq(auditLogs.actorId, profiles.id))
-            .orderBy(desc(auditLogs.createdAt))
-            .limit(8)
+        ? (() => {
+            const q = db
+              .select({
+                id: auditLogs.id,
+                actorRole: auditLogs.actorRole,
+                action: auditLogs.action,
+                entityType: auditLogs.entityType,
+                entityId: auditLogs.entityId,
+                result: auditLogs.result,
+                createdAt: auditLogs.createdAt,
+                actorName: profiles.fullName,
+                actorEmail: profiles.email,
+              })
+              .from(auditLogs)
+              .leftJoin(profiles, eq(auditLogs.actorId, profiles.id));
+            return profile.activityViewClearedAt
+              ? q
+                  .where(gt(auditLogs.createdAt, new Date(profile.activityViewClearedAt)))
+                  .orderBy(desc(auditLogs.createdAt))
+                  .limit(8)
+              : q.orderBy(desc(auditLogs.createdAt)).limit(8);
+          })()
         : db
             .select({
               id: auditLogs.id,
@@ -941,7 +1016,7 @@ router.delete('/branches/:id', requireRole(['super_admin', 'university_admin']),
 });
 
 // ─── Academic Years & Semesters CRUD ─────────────────────────────────────────
-router.post('/academic-years', requireRole(['super_admin', 'university_admin']), async (req: AuthRequest, res) => {
+router.post('/academic-years', requireModulePermission('subjects_semesters', 'create', 'You do not have permission to add academic years.'), async (req: AuthRequest, res) => {
   try {
     const schema = z.object({
       courseId: z.number().int().positive(),
@@ -961,7 +1036,7 @@ router.post('/academic-years', requireRole(['super_admin', 'university_admin']),
   }
 });
 
-router.put('/academic-years/:id', requireRole(['super_admin', 'university_admin']), async (req: AuthRequest, res) => {
+router.put('/academic-years/:id', requireModulePermission('subjects_semesters', 'edit', 'You do not have permission to edit academic years.'), async (req: AuthRequest, res) => {
   try {
     const id = Number(req.params['id']);
     if (!Number.isInteger(id) || id <= 0) {
@@ -993,7 +1068,7 @@ router.put('/academic-years/:id', requireRole(['super_admin', 'university_admin'
   }
 });
 
-router.delete('/academic-years/:id', requireRole(['super_admin', 'university_admin']), async (req: AuthRequest, res) => {
+router.delete('/academic-years/:id', requireModulePermission('subjects_semesters', 'delete', 'You do not have permission to delete academic years.'), async (req: AuthRequest, res) => {
   try {
     const id = Number(req.params['id']);
     if (!Number.isInteger(id) || id <= 0) {
@@ -1008,20 +1083,30 @@ router.delete('/academic-years/:id', requireRole(['super_admin', 'university_adm
   }
 });
 
-router.post('/semesters', requireRole(['super_admin', 'university_admin']), async (req: AuthRequest, res) => {
+router.post('/semesters', requireModulePermission('subjects_semesters', 'create', 'You do not have permission to add semesters.'), async (req: AuthRequest, res) => {
   try {
     const schema = z.object({
       courseId: z.number().int().positive(),
       academicYearId: z.number().int().positive(),
       semesterNumber: z.number().int().min(1).max(12),
       label: z.string().trim().min(2).max(60),
+      assignedGroup: z.enum(['group_a', 'group_b']).nullable().optional(),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid semester details.' });
       return;
     }
-    const [created] = await db.insert(semesters).values(parsed.data).returning();
+    const [created] = await db
+      .insert(semesters)
+      .values({
+        courseId: parsed.data.courseId,
+        academicYearId: parsed.data.academicYearId,
+        semesterNumber: parsed.data.semesterNumber,
+        label: parsed.data.label,
+        assignedGroup: parsed.data.assignedGroup ?? null,
+      })
+      .returning();
     await logAudit(req.profile!.id, 'create', 'semester', created?.id ?? null);
     res.status(201).json({ semester: created });
   } catch {
@@ -1029,7 +1114,7 @@ router.post('/semesters', requireRole(['super_admin', 'university_admin']), asyn
   }
 });
 
-router.put('/semesters/:id', requireRole(['super_admin', 'university_admin']), async (req: AuthRequest, res) => {
+router.put('/semesters/:id', requireModulePermission('subjects_semesters', 'edit', 'You do not have permission to edit semesters.'), async (req: AuthRequest, res) => {
   try {
     const id = Number(req.params['id']);
     if (!Number.isInteger(id) || id <= 0) {
@@ -1040,29 +1125,45 @@ router.put('/semesters/:id', requireRole(['super_admin', 'university_admin']), a
       academicYearId: z.number().int().positive(),
       semesterNumber: z.number().int().min(1).max(12),
       label: z.string().trim().min(2).max(60),
+      assignedGroup: z.enum(['group_a', 'group_b']).nullable().optional(),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid semester details.' });
       return;
     }
+    const nextAssignedGroup =
+      parsed.data.assignedGroup !== undefined ? parsed.data.assignedGroup : undefined;
     const [updated] = await db
       .update(semesters)
-      .set(parsed.data)
+      .set({
+        academicYearId: parsed.data.academicYearId,
+        semesterNumber: parsed.data.semesterNumber,
+        label: parsed.data.label,
+        ...(nextAssignedGroup !== undefined ? { assignedGroup: nextAssignedGroup } : {}),
+      })
       .where(eq(semesters.id, id))
       .returning();
     if (!updated) {
       res.status(404).json({ error: 'Semester not found.' });
       return;
     }
-    await logAudit(req.profile!.id, 'update', 'semester', id);
+    if (nextAssignedGroup !== undefined) {
+      await db
+        .update(profiles)
+        .set({ firstYearGroup: nextAssignedGroup, updatedAt: new Date() })
+        .where(eq(profiles.semesterId, id));
+    }
+    await logAudit(req.profile!.id, 'update', 'semester', id, {
+      assignedGroup: updated.assignedGroup ?? null,
+    });
     res.json({ semester: updated });
   } catch {
     res.status(500).json({ error: 'Could not update semester.' });
   }
 });
 
-router.delete('/semesters/:id', requireRole(['super_admin', 'university_admin']), async (req: AuthRequest, res) => {
+router.delete('/semesters/:id', requireModulePermission('subjects_semesters', 'delete', 'You do not have permission to delete semesters.'), async (req: AuthRequest, res) => {
   try {
     const id = Number(req.params['id']);
     if (!Number.isInteger(id) || id <= 0) {
@@ -1078,6 +1179,56 @@ router.delete('/semesters/:id', requireRole(['super_admin', 'university_admin'])
 });
 
 // ─── Subjects, Units & Topics ────────────────────────────────────────────────
+async function resolveNormalizedFirstYearGroup(
+  requested: 'common' | 'group_a' | 'group_b' | null | undefined,
+  semesterId?: number | null,
+  academicYearId?: number | null,
+): Promise<{ ok: true; value: 'common' | 'group_a' | 'group_b' } | { ok: false; error: string }> {
+  let effectiveYearNumber: number | null = null;
+  let semesterAssignedGroup: 'group_a' | 'group_b' | null = null;
+  if (semesterId && semesterId > 0) {
+    const [sem] = await db
+      .select({
+        academicYearId: semesters.academicYearId,
+        assignedGroup: semesters.assignedGroup,
+      })
+      .from(semesters)
+      .where(eq(semesters.id, semesterId))
+      .limit(1);
+    semesterAssignedGroup =
+      sem?.assignedGroup === 'group_a' || sem?.assignedGroup === 'group_b'
+        ? sem.assignedGroup
+        : null;
+    if (!academicYearId && sem?.academicYearId) {
+      const [yr] = await db
+        .select({ yearNumber: academicYears.yearNumber })
+        .from(academicYears)
+        .where(eq(academicYears.id, sem.academicYearId))
+        .limit(1);
+      effectiveYearNumber = yr?.yearNumber ?? null;
+    }
+  }
+  if (academicYearId && academicYearId > 0) {
+    const [yr] = await db
+      .select({ yearNumber: academicYears.yearNumber })
+      .from(academicYears)
+      .where(eq(academicYears.id, academicYearId))
+      .limit(1);
+    effectiveYearNumber = yr?.yearNumber ?? null;
+  }
+  if (requested === 'group_a' || requested === 'group_b') {
+    return { ok: true, value: requested };
+  }
+  if (semesterAssignedGroup) {
+    return { ok: true, value: semesterAssignedGroup };
+  }
+  if (effectiveYearNumber !== 1) return { ok: true, value: 'common' };
+  return {
+    ok: false,
+    error: 'Please select Group A or Group B for 1st-year items.',
+  };
+}
+
 router.get('/subjects', async (_req, res) => {
   try {
     const rows = await db
@@ -1092,9 +1243,11 @@ router.get('/subjects', async (_req, res) => {
         subjectCategory: subjects.subjectCategory,
         electiveAllBranches: subjects.electiveAllBranches,
         isSharedFirstYear: subjects.isSharedFirstYear,
+        firstYearGroup: subjects.firstYearGroup,
         description: subjects.description,
         semesterLabel: semesters.label,
         yearLabel: academicYears.label,
+        yearNumber: academicYears.yearNumber,
         courseShortName: courses.shortName,
       })
       .from(subjects)
@@ -1147,7 +1300,7 @@ router.get('/subjects', async (_req, res) => {
 
 router.post(
   '/subjects',
-  requireRole(['super_admin', 'vice_admin', 'university_admin']),
+  requireModulePermission('subjects_semesters', 'create', 'You do not have permission to add subjects.'),
   async (req: AuthRequest, res) => {
   try {
     const schema = z.object({
@@ -1160,6 +1313,7 @@ router.post(
       subjectCategory: z.enum(['branch', 'common', 'elective']).optional(),
       electiveAllBranches: z.boolean().default(false),
       isSharedFirstYear: z.boolean().default(false),
+      firstYearGroup: z.enum(['common', 'group_a', 'group_b']).optional(),
       description: z.string().trim().max(500).optional(),
       branchIds: z.array(z.number().int().positive()).default([]),
       defaultUnitCount: z.number().int().min(0).max(10).default(5),
@@ -1193,6 +1347,17 @@ router.post(
       }
     }
 
+    const groupResult = await resolveNormalizedFirstYearGroup(
+      parsed.data.firstYearGroup,
+      parsed.data.semesterId,
+      null,
+    );
+    if (!groupResult.ok) {
+      res.status(400).json({ error: groupResult.error });
+      return;
+    }
+    const normalizedFirstYearGroup = groupResult.value;
+
     const [created] = await db
       .insert(subjects)
       .values({
@@ -1205,6 +1370,7 @@ router.post(
         subjectCategory: effectiveCategory,
         electiveAllBranches: effectiveElectiveAll,
         isSharedFirstYear: isCommon,
+        firstYearGroup: normalizedFirstYearGroup,
         description: parsed.data.description || '',
       })
       .returning();
@@ -1228,6 +1394,7 @@ router.post(
       await logAudit(req.profile!.id, 'create', 'subject', created.id, {
         code: created.code,
         category: effectiveCategory,
+        firstYearGroup: normalizedFirstYearGroup,
         branchIds: uniqueBranchIds,
       });
     }
@@ -1247,7 +1414,7 @@ router.post(
 
 router.put(
   '/subjects/:id',
-  requireRole(['super_admin', 'vice_admin', 'university_admin']),
+  requireModulePermission('subjects_semesters', 'edit', 'You do not have permission to edit subjects.'),
   async (req: AuthRequest, res) => {
   try {
     const id = Number(req.params['id']);
@@ -1265,6 +1432,7 @@ router.put(
       subjectCategory: z.enum(['branch', 'common', 'elective']).optional(),
       electiveAllBranches: z.boolean().default(false),
       isSharedFirstYear: z.boolean().default(false),
+      firstYearGroup: z.enum(['common', 'group_a', 'group_b']).optional(),
       description: z.string().trim().max(500).optional(),
       branchIds: z.array(z.number().int().positive()).default([]),
     });
@@ -1297,6 +1465,17 @@ router.put(
       }
     }
 
+    const groupResult = await resolveNormalizedFirstYearGroup(
+      parsed.data.firstYearGroup,
+      parsed.data.semesterId,
+      null,
+    );
+    if (!groupResult.ok) {
+      res.status(400).json({ error: groupResult.error });
+      return;
+    }
+    const normalizedFirstYearGroup = groupResult.value;
+
     const [updated] = await db
       .update(subjects)
       .set({
@@ -1309,6 +1488,7 @@ router.put(
         subjectCategory: effectiveCategory,
         electiveAllBranches: effectiveElectiveAll,
         isSharedFirstYear: isCommon,
+        firstYearGroup: normalizedFirstYearGroup,
         description: parsed.data.description || '',
       })
       .where(eq(subjects.id, id))
@@ -1330,6 +1510,7 @@ router.put(
     await logAudit(req.profile!.id, 'update', 'subject', id, {
       code: updated.code,
       category: effectiveCategory,
+      firstYearGroup: normalizedFirstYearGroup,
       branchIds: uniqueBranchIds,
     });
     res.json({ subject: updated });
@@ -1348,7 +1529,7 @@ router.put(
 
 router.delete(
   '/subjects/:id',
-  requireRole(['super_admin', 'vice_admin', 'university_admin']),
+  requireModulePermission('subjects_semesters', 'delete', 'You do not have permission to delete subjects.'),
   async (req: AuthRequest, res) => {
   try {
     const id = Number(req.params['id']);
@@ -1366,7 +1547,7 @@ router.delete(
 
 router.post(
   '/units',
-  requirePermission((p) => p.canManageAcademic, 'You do not have permission to manage units.'),
+  requireModulePermission('subjects_semesters', 'create', 'You do not have permission to manage units.'),
   async (req: AuthRequest, res) => {
     try {
       const schema = z.object({
@@ -1399,7 +1580,7 @@ router.post(
 
 router.put(
   '/units/:id',
-  requirePermission((p) => p.canManageAcademic, 'You do not have permission to manage units.'),
+  requireModulePermission('subjects_semesters', 'edit', 'You do not have permission to manage units.'),
   async (req: AuthRequest, res) => {
     try {
       const id = Number(req.params['id']);
@@ -1445,7 +1626,7 @@ router.put(
 
 router.delete(
   '/units/:id',
-  requirePermission((p) => p.canManageAcademic, 'You do not have permission to manage units.'),
+  requireModulePermission('subjects_semesters', 'delete', 'You do not have permission to manage units.'),
   async (req: AuthRequest, res) => {
     try {
       const id = Number(req.params['id']);
@@ -1467,7 +1648,7 @@ router.delete(
 
 router.post(
   '/topics',
-  requirePermission((p) => p.canManageAcademic, 'You do not have permission to manage topics.'),
+  requireModulePermission('subjects_semesters', 'create', 'You do not have permission to manage topics.'),
   async (req: AuthRequest, res) => {
     try {
       const schema = z.object({
@@ -1505,6 +1686,16 @@ async function isApprovedExaminationTypeId(examTypeId?: number | null): Promise<
     )
     .limit(1);
   return Boolean(match);
+}
+
+async function resolveExamPdfModule(examTypeId?: number | null): Promise<AdminModuleKey> {
+  if (!examTypeId) return 'pyq_pdfs';
+  const [match] = await db
+    .select({ code: examinationTypes.code })
+    .from(examinationTypes)
+    .where(eq(examinationTypes.id, examTypeId))
+    .limit(1);
+  return resolveExamPdfModuleByCode(match?.code);
 }
 
 // ─── Examination Coverage ────────────────────────────────────────────────────
@@ -1571,6 +1762,10 @@ function removeLocalUploadedFile(fileUrl?: string | null) {
   if (!fileUrl || !fileUrl.startsWith('/api/files/')) return;
   const filename = path.basename(fileUrl.replace('/api/files/', ''));
   if (!filename || filename === '.' || filename === '..') return;
+  void db
+    .delete(storedFiles)
+    .where(eq(storedFiles.filename, filename))
+    .catch(() => {});
   const resolved = path.resolve(UPLOADS_DIR, filename);
   if (!resolved.startsWith(UPLOADS_DIR + path.sep)) return;
   try {
@@ -1583,9 +1778,38 @@ function removeLocalUploadedFile(fileUrl?: string | null) {
 }
 
 // ─── Study Materials CRUD & Publishing ───────────────────────────────────────
-router.get('/materials', async (_req, res) => {
+router.get('/materials', async (req: AuthRequest, res) => {
   try {
-    const rows = await db
+    const activeRole = getActiveAccessRole(req.profile!);
+    const perms =
+      req.effectivePermissions ??
+      resolveEffectivePermissions(
+        req.profile!.role,
+        req.profile!.permissions as Partial<AdminPermissions> | null,
+        req.profile!.accountStatus,
+      );
+    const canViewSyllabus = hasModuleAccess(activeRole, perms, 'syllabus', 'view');
+    const canViewNotes = hasModuleAccess(activeRole, perms, 'notes_materials', 'view');
+    if (!canViewSyllabus && !canViewNotes) {
+      await logAuditEntry({
+        actorId: req.profile!.id,
+        actorRole: activeRole,
+        action: 'access_denied',
+        entityType: 'module:study_materials',
+        result: 'denied',
+      });
+      res.status(403).json({ error: 'You do not have permission to view syllabus or study materials.' });
+      return;
+    }
+
+    const materialFilter =
+      canViewSyllabus && canViewNotes
+        ? undefined
+        : canViewSyllabus
+          ? eq(studyMaterials.materialType, 'syllabus')
+          : sql`${studyMaterials.materialType} <> 'syllabus'`;
+
+    const baseQuery = db
       .select({
         id: studyMaterials.id,
         title: studyMaterials.title,
@@ -1598,6 +1822,7 @@ router.get('/materials', async (_req, res) => {
         academicYearId: sql<number | null>`COALESCE(${studyMaterials.academicYearId}, ${semesters.academicYearId})`,
         semesterId: studyMaterials.semesterId,
         subjectId: studyMaterials.subjectId,
+        firstYearGroup: studyMaterials.firstYearGroup,
         unitId: studyMaterials.unitId,
         examinationTypeId: studyMaterials.examinationTypeId,
         fileUrl: studyMaterials.fileUrl,
@@ -1629,7 +1854,9 @@ router.get('/materials', async (_req, res) => {
       .leftJoin(courses, eq(studyMaterials.courseId, courses.id))
       .leftJoin(branches, eq(studyMaterials.branchId, branches.id))
       .leftJoin(universities, eq(studyMaterials.universityId, universities.id))
-      .leftJoin(examinationTypes, eq(studyMaterials.examinationTypeId, examinationTypes.id))
+      .leftJoin(examinationTypes, eq(studyMaterials.examinationTypeId, examinationTypes.id));
+
+    const rows = await (materialFilter ? baseQuery.where(materialFilter) : baseQuery)
       .orderBy(desc(studyMaterials.createdAt))
       .limit(200);
     res.json({
@@ -1665,6 +1892,7 @@ const materialBodySchema = z
     academicYearId: z.number().int().positive().nullable().optional(),
     semesterId: z.number().int().positive().nullable().optional(),
     subjectId: z.number().int().positive().nullable().optional(),
+    firstYearGroup: z.enum(['common', 'group_a', 'group_b']).optional(),
     unitId: z.number().int().positive().nullable().optional(),
     examinationTypeId: z.number().int().positive().nullable().optional(),
     fileUrl: z.string().trim().max(500).optional(),
@@ -1749,13 +1977,23 @@ router.post('/materials', async (req: AuthRequest, res) => {
         req.profile!.accountStatus,
       );
 
-    if (!isMainAdminRole(activeRole) && !perms.canUploadPdfs) {
-      res.status(403).json({ error: 'You do not have permission to upload study materials.' });
-      return;
-    }
-    const mappedCategory = mapMaterialTypeToCategory(parsed.data.materialType);
-    if (!isMainAdminRole(activeRole) && !isCategoryAllowed(activeRole, perms, mappedCategory)) {
-      res.status(403).json({ error: 'You are not assigned to manage this material category.' });
+    const requiredModule: AdminModuleKey =
+      parsed.data.materialType === 'syllabus' ? 'syllabus' : 'notes_materials';
+    if (!hasModuleAccess(activeRole, perms, requiredModule, 'create')) {
+      await logAuditEntry({
+        actorId: req.profile!.id,
+        actorRole: activeRole,
+        action: 'access_denied',
+        entityType: `module:${requiredModule}`,
+        details: { action: 'create', materialType: parsed.data.materialType },
+        result: 'denied',
+      });
+      res.status(403).json({
+        error:
+          requiredModule === 'syllabus'
+            ? 'You do not have permission to upload syllabus PDFs.'
+            : 'You do not have permission to upload notes or study materials.',
+      });
       return;
     }
 
@@ -1771,13 +2009,18 @@ router.post('/materials', async (req: AuthRequest, res) => {
       effectiveStatus = 'pending_approval';
     }
 
+    const groupResult = await resolveNormalizedFirstYearGroup(
+      parsed.data.firstYearGroup,
+      parsed.data.materialType === 'syllabus' ? null : (parsed.data.semesterId ?? null),
+      parsed.data.academicYearId ?? null,
+    );
+    if (!groupResult.ok) {
+      res.status(400).json({ error: groupResult.error });
+      return;
+    }
+    const normalizedFirstYearGroup = groupResult.value;
+
     if (parsed.data.materialType === 'syllabus') {
-      if (!isMainAdminRole(activeRole)) {
-        res.status(403).json({
-          error: 'Only the Super Admin can upload the official combined syllabus PDF.',
-        });
-        return;
-      }
       if (!parsed.data.academicYearId) {
         res.status(400).json({
           error: 'Please select an academic year for the combined syllabus PDF.',
@@ -1799,6 +2042,7 @@ router.post('/materials', async (req: AuthRequest, res) => {
             eq(studyMaterials.universityId, parsed.data.universityId),
             eq(studyMaterials.courseId, parsed.data.courseId),
             eq(studyMaterials.academicYearId, parsed.data.academicYearId),
+            eq(studyMaterials.firstYearGroup, normalizedFirstYearGroup),
             sql`${studyMaterials.semesterId} IS NULL`,
             sql`${studyMaterials.subjectId} IS NULL`,
             targetBranchId === null
@@ -1819,6 +2063,7 @@ router.post('/materials', async (req: AuthRequest, res) => {
             courseId: parsed.data.courseId,
             branchId: targetBranchId,
             academicYearId: parsed.data.academicYearId,
+            firstYearGroup: normalizedFirstYearGroup,
             semesterId: null,
             subjectId: null,
             unitId: null,
@@ -1850,7 +2095,7 @@ router.post('/materials', async (req: AuthRequest, res) => {
           'replace_syllabus',
           'study_material',
           replaced.id,
-          { title: replaced.title, status: effectiveStatus },
+          { title: replaced.title, status: effectiveStatus, firstYearGroup: normalizedFirstYearGroup },
           activeRole,
         );
         res.status(200).json({ material: replaced, replaced: true });
@@ -1866,6 +2111,7 @@ router.post('/materials', async (req: AuthRequest, res) => {
         publicationStatus: effectiveStatus,
         branchId: parsed.data.branchId ?? null,
         academicYearId: parsed.data.academicYearId ?? null,
+        firstYearGroup: normalizedFirstYearGroup,
         semesterId: isCombinedSyllabus ? null : (parsed.data.semesterId ?? null),
         subjectId: isCombinedSyllabus ? null : (parsed.data.subjectId ?? null),
         unitId: isCombinedSyllabus ? null : (parsed.data.unitId ?? null),
@@ -1924,6 +2170,7 @@ router.put('/materials/:id', async (req: AuthRequest, res) => {
     const [existing] = await db
       .select({
         id: studyMaterials.id,
+        materialType: studyMaterials.materialType,
         fileUrl: studyMaterials.fileUrl,
         publishedAt: studyMaterials.publishedAt,
         uploadedById: studyMaterials.uploadedById,
@@ -1947,13 +2194,29 @@ router.put('/materials/:id', async (req: AuthRequest, res) => {
         req.profile!.accountStatus,
       );
 
-    if (!isMainAdminRole(activeRole) && !perms.canUploadPdfs) {
-      res.status(403).json({ error: 'You do not have permission to edit study materials.' });
-      return;
-    }
-    const mappedCategory = mapMaterialTypeToCategory(parsed.data.materialType);
-    if (!isMainAdminRole(activeRole) && !isCategoryAllowed(activeRole, perms, mappedCategory)) {
-      res.status(403).json({ error: 'You are not assigned to manage this material category.' });
+    const existingModule: AdminModuleKey =
+      existing.materialType === 'syllabus' ? 'syllabus' : 'notes_materials';
+    const targetModule: AdminModuleKey =
+      parsed.data.materialType === 'syllabus' ? 'syllabus' : 'notes_materials';
+    if (
+      !hasModuleAccess(activeRole, perms, existingModule, 'edit') ||
+      !hasModuleAccess(activeRole, perms, targetModule, 'edit')
+    ) {
+      await logAuditEntry({
+        actorId: req.profile!.id,
+        actorRole: activeRole,
+        action: 'access_denied',
+        entityType: `module:${targetModule}`,
+        entityId: id,
+        details: { action: 'edit', existingModule, targetModule },
+        result: 'denied',
+      });
+      res.status(403).json({
+        error:
+          targetModule === 'syllabus' || existingModule === 'syllabus'
+            ? 'You do not have permission to edit syllabus PDFs.'
+            : 'You do not have permission to edit study materials.',
+      });
       return;
     }
 
@@ -1975,14 +2238,17 @@ router.put('/materials/:id', async (req: AuthRequest, res) => {
       nextStatus = existing.publicationStatus === 'published' ? 'published' : 'pending_approval';
     }
 
-    if (parsed.data.materialType === 'syllabus' && !isMainAdminRole(activeRole)) {
-      res.status(403).json({
-        error: 'Only the Super Admin can update or replace the official combined syllabus PDF.',
-      });
+    const isCombinedSyllabus = parsed.data.materialType === 'syllabus';
+    const groupResult = await resolveNormalizedFirstYearGroup(
+      parsed.data.firstYearGroup,
+      isCombinedSyllabus ? null : (parsed.data.semesterId ?? null),
+      parsed.data.academicYearId ?? null,
+    );
+    if (!groupResult.ok) {
+      res.status(400).json({ error: groupResult.error });
       return;
     }
-
-    const isCombinedSyllabus = parsed.data.materialType === 'syllabus';
+    const normalizedFirstYearGroup = groupResult.value;
     const nextFileUrl = parsed.data.fileUrl !== undefined ? parsed.data.fileUrl : existing.fileUrl;
     const [updated] = await db
       .update(studyMaterials)
@@ -1994,6 +2260,7 @@ router.put('/materials/:id', async (req: AuthRequest, res) => {
         courseId: parsed.data.courseId,
         branchId: parsed.data.branchId ?? null,
         academicYearId: parsed.data.academicYearId ?? null,
+        firstYearGroup: normalizedFirstYearGroup,
         semesterId: isCombinedSyllabus ? null : (parsed.data.semesterId ?? null),
         subjectId: isCombinedSyllabus ? null : (parsed.data.subjectId ?? null),
         unitId: isCombinedSyllabus ? null : (parsed.data.unitId ?? null),
@@ -2057,6 +2324,7 @@ router.patch('/materials/:id/status', async (req: AuthRequest, res) => {
     const [existing] = await db
       .select({
         id: studyMaterials.id,
+        materialType: studyMaterials.materialType,
         publicationStatus: studyMaterials.publicationStatus,
         uploadedById: studyMaterials.uploadedById,
       })
@@ -2065,6 +2333,24 @@ router.patch('/materials/:id/status', async (req: AuthRequest, res) => {
       .limit(1);
     if (!existing) {
       res.status(404).json({ error: 'Study material not found.' });
+      return;
+    }
+    const existingModule: AdminModuleKey =
+      existing.materialType === 'syllabus' ? 'syllabus' : 'notes_materials';
+    if (
+      !hasModuleAccess(activeRole, perms, existingModule, 'edit') &&
+      !(status === 'published' && perms.canApproveContent)
+    ) {
+      await logAuditEntry({
+        actorId: req.profile!.id,
+        actorRole: activeRole,
+        action: 'access_denied',
+        entityType: `module:${existingModule}`,
+        entityId: id,
+        details: { action: 'status_change', status },
+        result: 'denied',
+      });
+      res.status(403).json({ error: 'You do not have permission to change the status of this material.' });
       return;
     }
     if (status === 'published' && isAssistantAdminRole(activeRole)) {
@@ -2124,9 +2410,23 @@ router.delete('/materials/:id', async (req: AuthRequest, res) => {
         req.profile!.permissions as Partial<AdminPermissions> | null,
         req.profile!.accountStatus,
       );
-    if (existing.materialType === 'syllabus' && !isMainAdminRole(activeRole)) {
+    const targetModule: AdminModuleKey =
+      existing.materialType === 'syllabus' ? 'syllabus' : 'notes_materials';
+    if (!hasModuleAccess(activeRole, perms, targetModule, 'delete')) {
+      await logAudit(
+        req.profile!.id,
+        'delete_denied',
+        'study_material',
+        id,
+        { reason: 'missing_module_permission', module: targetModule },
+        activeRole,
+        'denied',
+      );
       res.status(403).json({
-        error: 'Only the Super Admin can delete the official combined syllabus PDF.',
+        error:
+          targetModule === 'syllabus'
+            ? 'You do not have permission to delete syllabus PDFs.'
+            : 'You do not have permission to delete study materials.',
       });
       return;
     }
@@ -2166,7 +2466,10 @@ const approvedMarksSchema = z
   .int(INVALID_QUESTION_MARKS_ERROR)
   .refine((val) => isApprovedQuestionMarks(val), { message: INVALID_QUESTION_MARKS_ERROR });
 
-router.get('/questions', async (req: AuthRequest, res) => {
+router.get(
+  '/questions',
+  requireModulePermission('important_questions', 'view', 'You do not have permission to view important questions.'),
+  async (req: AuthRequest, res) => {
   try {
     const conditions = [inArray(importantQuestions.marks, [...APPROVED_QUESTION_MARKS])];
     const examTypeId = Number(req.query['examinationTypeId'] ?? req.query['examTypeId']);
@@ -2198,6 +2501,7 @@ router.get('/questions', async (req: AuthRequest, res) => {
         branchId: importantQuestions.branchId,
         semesterId: importantQuestions.semesterId,
         subjectId: importantQuestions.subjectId,
+        firstYearGroup: importantQuestions.firstYearGroup,
         unitId: importantQuestions.unitId,
         examinationTypeId: importantQuestions.examinationTypeId,
         questionText: importantQuestions.questionText,
@@ -2215,11 +2519,13 @@ router.get('/questions', async (req: AuthRequest, res) => {
         examTypeName: examinationTypes.name,
         examTypeCode: examinationTypes.code,
         semesterLabel: semesters.label,
+        yearNumber: academicYears.yearNumber,
       })
       .from(importantQuestions)
       .leftJoin(subjects, eq(importantQuestions.subjectId, subjects.id))
       .leftJoin(units, eq(importantQuestions.unitId, units.id))
       .leftJoin(semesters, eq(importantQuestions.semesterId, semesters.id))
+      .leftJoin(academicYears, eq(semesters.academicYearId, academicYears.id))
       .leftJoin(examinationTypes, eq(importantQuestions.examinationTypeId, examinationTypes.id))
       .where(and(...conditions))
       .orderBy(desc(importantQuestions.marks), desc(importantQuestions.createdAt))
@@ -2245,7 +2551,10 @@ router.get('/questions', async (req: AuthRequest, res) => {
   }
 });
 
-router.post('/questions', async (req: AuthRequest, res) => {
+router.post(
+  '/questions',
+  requireModulePermission('important_questions', 'create', 'You do not have permission to add important questions.'),
+  async (req: AuthRequest, res) => {
   try {
     const schema = z.object({
       universityId: z.number().int().positive(),
@@ -2253,6 +2562,7 @@ router.post('/questions', async (req: AuthRequest, res) => {
       branchId: z.number().int().positive().nullable().optional(),
       semesterId: z.number().int().positive(),
       subjectId: z.number().int().positive(),
+      firstYearGroup: z.enum(['common', 'group_a', 'group_b']).optional(),
       unitId: z.number().int().positive().nullable().optional(),
       examinationTypeId: z.number().int().positive().nullable().optional(),
       questionText: z.string().trim().min(5).max(3000),
@@ -2289,6 +2599,17 @@ router.post('/questions', async (req: AuthRequest, res) => {
       effectiveStatus = 'pending_review';
     }
 
+    const groupResult = await resolveNormalizedFirstYearGroup(
+      parsed.data.firstYearGroup,
+      parsed.data.semesterId,
+      null,
+    );
+    if (!groupResult.ok) {
+      res.status(400).json({ error: groupResult.error });
+      return;
+    }
+    const normalizedFirstYearGroup = groupResult.value;
+
     const created = await db.transaction(async (tx) => {
       const [qRow] = await tx
         .insert(importantQuestions)
@@ -2298,6 +2619,7 @@ router.post('/questions', async (req: AuthRequest, res) => {
           branchId: parsed.data.branchId ?? null,
           semesterId: parsed.data.semesterId,
           subjectId: parsed.data.subjectId,
+          firstYearGroup: normalizedFirstYearGroup,
           unitId: parsed.data.unitId ?? null,
           examinationTypeId: parsed.data.examinationTypeId ?? null,
           questionText: parsed.data.questionText,
@@ -2327,7 +2649,10 @@ router.post('/questions', async (req: AuthRequest, res) => {
   }
 });
 
-router.patch('/questions/:id/status', async (req: AuthRequest, res) => {
+router.patch(
+  '/questions/:id/status',
+  requireModulePermission('important_questions', 'edit', 'You do not have permission to update important questions.'),
+  async (req: AuthRequest, res) => {
   try {
     const id = Number(req.params['id']);
     const status = String(req.body?.publicationStatus ?? '');
@@ -2382,7 +2707,10 @@ router.patch('/questions/:id/status', async (req: AuthRequest, res) => {
   }
 });
 
-router.put('/questions/:id', async (req: AuthRequest, res) => {
+router.put(
+  '/questions/:id',
+  requireModulePermission('important_questions', 'edit', 'You do not have permission to edit important questions.'),
+  async (req: AuthRequest, res) => {
   try {
     const id = Number(req.params['id']);
     if (!Number.isInteger(id) || id <= 0) {
@@ -2395,6 +2723,7 @@ router.put('/questions/:id', async (req: AuthRequest, res) => {
       branchId: z.number().int().positive().nullable().optional(),
       semesterId: z.number().int().positive().optional(),
       subjectId: z.number().int().positive().optional(),
+      firstYearGroup: z.enum(['common', 'group_a', 'group_b']).optional(),
       unitId: z.number().int().positive().nullable().optional(),
       examinationTypeId: z.number().int().positive().nullable().optional(),
       questionText: z.string().trim().min(5).max(3000),
@@ -2453,6 +2782,18 @@ router.put('/questions/:id', async (req: AuthRequest, res) => {
       effectiveStatus = 'pending_review';
     }
 
+    const nextSemesterId = parsed.data.semesterId ?? existing.semesterId;
+    const groupResult = await resolveNormalizedFirstYearGroup(
+      parsed.data.firstYearGroup ?? (existing.firstYearGroup as 'common' | 'group_a' | 'group_b'),
+      nextSemesterId,
+      null,
+    );
+    if (!groupResult.ok) {
+      res.status(400).json({ error: groupResult.error });
+      return;
+    }
+    const normalizedFirstYearGroup = groupResult.value;
+
     const updated = await db.transaction(async (tx) => {
       const [qRow] = await tx
         .update(importantQuestions)
@@ -2462,6 +2803,7 @@ router.put('/questions/:id', async (req: AuthRequest, res) => {
           ...(parsed.data.branchId !== undefined ? { branchId: parsed.data.branchId } : {}),
           ...(parsed.data.semesterId !== undefined ? { semesterId: parsed.data.semesterId } : {}),
           ...(parsed.data.subjectId !== undefined ? { subjectId: parsed.data.subjectId } : {}),
+          firstYearGroup: normalizedFirstYearGroup,
           ...(parsed.data.unitId !== undefined ? { unitId: parsed.data.unitId } : {}),
           ...(parsed.data.examinationTypeId !== undefined
             ? { examinationTypeId: parsed.data.examinationTypeId }
@@ -2525,7 +2867,10 @@ router.put('/questions/:id', async (req: AuthRequest, res) => {
   }
 });
 
-router.delete('/questions/:id', async (req: AuthRequest, res) => {
+router.delete(
+  '/questions/:id',
+  requireModulePermission('important_questions', 'delete', 'You do not have permission to delete important questions.'),
+  async (req: AuthRequest, res) => {
   try {
     const id = Number(req.params['id']);
     if (!Number.isInteger(id) || id <= 0) {
@@ -2584,7 +2929,10 @@ router.delete('/questions/:id', async (req: AuthRequest, res) => {
   }
 });
 
-router.post('/questions/import', async (req: AuthRequest, res) => {
+router.post(
+  '/questions/import',
+  requireModulePermission('important_questions', 'create', 'You do not have permission to import important questions.'),
+  async (req: AuthRequest, res) => {
   try {
     const schema = z.object({
       universityId: z.number().int().positive(),
@@ -2592,6 +2940,7 @@ router.post('/questions/import', async (req: AuthRequest, res) => {
       branchId: z.number().int().positive().nullable().optional(),
       semesterId: z.number().int().positive(),
       subjectId: z.number().int().positive(),
+      firstYearGroup: z.enum(['common', 'group_a', 'group_b']).optional(),
       unitId: z.number().int().positive().nullable().optional(),
       examinationTypeId: z.number().int().positive().nullable().optional(),
       publicationStatus: z.enum(['draft', 'pending_review', 'published']).default('draft'),
@@ -2636,6 +2985,17 @@ router.post('/questions/import', async (req: AuthRequest, res) => {
       effectiveStatus = 'pending_review';
     }
 
+    const groupResult = await resolveNormalizedFirstYearGroup(
+      parsed.data.firstYearGroup,
+      parsed.data.semesterId,
+      null,
+    );
+    if (!groupResult.ok) {
+      res.status(400).json({ error: groupResult.error });
+      return;
+    }
+    const normalizedFirstYearGroup = groupResult.value;
+
     const imported = await db.transaction(async (tx) => {
       let count = 0;
       for (const r of parsed.data.rows) {
@@ -2647,6 +3007,7 @@ router.post('/questions/import', async (req: AuthRequest, res) => {
             branchId: parsed.data.branchId ?? null,
             semesterId: parsed.data.semesterId,
             subjectId: parsed.data.subjectId,
+            firstYearGroup: normalizedFirstYearGroup,
             unitId: parsed.data.unitId ?? null,
             examinationTypeId: parsed.data.examinationTypeId ?? null,
             questionText: r.questionText,
@@ -2685,12 +3046,49 @@ function isPdfFileReference(fileUrl?: string | null, fileName?: string | null): 
 
 router.get('/pyqs', async (req: AuthRequest, res) => {
   try {
+    const activeRole = getActiveAccessRole(req.profile!);
+    const perms =
+      req.effectivePermissions ??
+      resolveEffectivePermissions(
+        req.profile!.role,
+        req.profile!.permissions as Partial<AdminPermissions> | null,
+        req.profile!.accountStatus,
+      );
+    const canViewPut = hasModuleAccess(activeRole, perms, 'put_pdfs', 'view');
+    const canViewPyq = hasModuleAccess(activeRole, perms, 'pyq_pdfs', 'view');
+    if (!canViewPut && !canViewPyq) {
+      await logAuditEntry({
+        actorId: req.profile!.id,
+        actorRole: activeRole,
+        action: 'access_denied',
+        entityType: 'module:exam_pdfs',
+        result: 'denied',
+      });
+      res.status(403).json({ error: 'You do not have permission to view PUT or PYQ PDFs.' });
+      return;
+    }
+
     const conditions: any[] = [];
     const examTypeId = Number(req.query['examinationTypeId'] ?? req.query['examTypeId']);
     const examCode = String(req.query['examCode'] ?? '').trim().toUpperCase();
     const semesterId = Number(req.query['semesterId']);
     const subjectId = Number(req.query['subjectId']);
     const search = String(req.query['q'] ?? '').trim();
+
+    if (examCode === 'PUT' && !canViewPut) {
+      res.status(403).json({ error: 'You do not have permission to view PUT PDFs.' });
+      return;
+    }
+    if (examCode === 'EXTERNAL' && !canViewPyq) {
+      res.status(403).json({ error: 'You do not have permission to view PYQ PDFs.' });
+      return;
+    }
+
+    if (canViewPut && !canViewPyq) {
+      conditions.push(sql`upper(${examinationTypes.code}) = 'PUT'`);
+    } else if (!canViewPut && canViewPyq) {
+      conditions.push(sql`(${examinationTypes.code} IS NULL OR upper(${examinationTypes.code}) <> 'PUT')`);
+    }
 
     const includeArchivedExternal = String(req.query['includeArchivedExternal'] ?? '') === '1';
     if (!includeArchivedExternal && examCode !== 'EXTERNAL') {
@@ -2728,6 +3126,7 @@ router.get('/pyqs', async (req: AuthRequest, res) => {
         branchId: previousYearPapers.branchId,
         semesterId: previousYearPapers.semesterId,
         subjectId: previousYearPapers.subjectId,
+        firstYearGroup: previousYearPapers.firstYearGroup,
         examinationTypeId: previousYearPapers.examinationTypeId,
         examYear: previousYearPapers.examYear,
         academicSession: previousYearPapers.academicSession,
@@ -2740,6 +3139,7 @@ router.get('/pyqs', async (req: AuthRequest, res) => {
         subjectName: subjects.name,
         subjectCode: subjects.code,
         semesterLabel: semesters.label,
+        yearNumber: academicYears.yearNumber,
         examTypeName: examinationTypes.name,
         examTypeCode: examinationTypes.code,
         createdAt: previousYearPapers.createdAt,
@@ -2748,6 +3148,7 @@ router.get('/pyqs', async (req: AuthRequest, res) => {
       .from(previousYearPapers)
       .leftJoin(subjects, eq(previousYearPapers.subjectId, subjects.id))
       .leftJoin(semesters, eq(previousYearPapers.semesterId, semesters.id))
+      .leftJoin(academicYears, eq(semesters.academicYearId, academicYears.id))
       .leftJoin(examinationTypes, eq(previousYearPapers.examinationTypeId, examinationTypes.id));
 
     const rows = await (conditions.length ? baseQuery.where(and(...conditions)) : baseQuery)
@@ -2769,6 +3170,7 @@ router.post('/pyqs', async (req: AuthRequest, res) => {
       branchId: z.number().int().positive().nullable().optional(),
       semesterId: z.number().int().positive(),
       subjectId: z.number().int().positive(),
+      firstYearGroup: z.enum(['common', 'group_a', 'group_b']).optional(),
       examinationTypeId: z.number().int().positive(),
       examYear: z.number().int().min(1990).max(2100),
       academicSession: z.string().trim().min(4).max(30),
@@ -2802,8 +3204,22 @@ router.post('/pyqs', async (req: AuthRequest, res) => {
         req.profile!.permissions as Partial<AdminPermissions> | null,
         req.profile!.accountStatus,
       );
-    if (!isMainAdminRole(activeRole) && !perms.canUploadPdfs) {
-      res.status(403).json({ error: 'You do not have permission to upload question papers.' });
+    const requiredModule = await resolveExamPdfModule(parsed.data.examinationTypeId);
+    if (!hasModuleAccess(activeRole, perms, requiredModule, 'create')) {
+      await logAuditEntry({
+        actorId: req.profile!.id,
+        actorRole: activeRole,
+        action: 'access_denied',
+        entityType: `module:${requiredModule}`,
+        details: { action: 'create', examinationTypeId: parsed.data.examinationTypeId },
+        result: 'denied',
+      });
+      res.status(403).json({
+        error:
+          requiredModule === 'put_pdfs'
+            ? 'You do not have permission to upload PUT PDFs.'
+            : 'You do not have permission to upload PYQ PDFs.',
+      });
       return;
     }
     let effectiveStatus: string = parsed.data.publicationStatus;
@@ -2813,11 +3229,26 @@ router.post('/pyqs', async (req: AuthRequest, res) => {
     ) {
       effectiveStatus = 'pending_review';
     }
+    const groupResult = await resolveNormalizedFirstYearGroup(
+      parsed.data.firstYearGroup,
+      parsed.data.semesterId,
+      null,
+    );
+    if (!groupResult.ok) {
+      res.status(400).json({ error: groupResult.error });
+      return;
+    }
+    const normalizedFirstYearGroup = groupResult.value;
     const [created] = await db
       .insert(previousYearPapers)
-      .values({ ...parsed.data, publicationStatus: effectiveStatus, uploadedById: req.profile!.id })
+      .values({
+        ...parsed.data,
+        firstYearGroup: normalizedFirstYearGroup,
+        publicationStatus: effectiveStatus,
+        uploadedById: req.profile!.id,
+      })
       .returning();
-    await logAudit(req.profile!.id, 'create', 'previous_year_paper', created?.id ?? null, { status: effectiveStatus }, activeRole);
+    await logAudit(req.profile!.id, 'create', 'previous_year_paper', created?.id ?? null, { status: effectiveStatus, firstYearGroup: normalizedFirstYearGroup }, activeRole);
     res.status(201).json({ pyq: created });
   } catch {
     res.status(500).json({ error: 'Could not save examination PDF.' });
@@ -2838,6 +3269,7 @@ router.put('/pyqs/:id', async (req: AuthRequest, res) => {
       branchId: z.number().int().positive().nullable().optional(),
       semesterId: z.number().int().positive().optional(),
       subjectId: z.number().int().positive().optional(),
+      firstYearGroup: z.enum(['common', 'group_a', 'group_b']).optional(),
       examinationTypeId: z.number().int().positive().optional(),
       examYear: z.number().int().min(1990).max(2100).optional(),
       academicSession: z.string().trim().min(4).max(30).optional(),
@@ -2868,14 +3300,35 @@ router.put('/pyqs/:id', async (req: AuthRequest, res) => {
         req.profile!.permissions as Partial<AdminPermissions> | null,
         req.profile!.accountStatus,
       );
-    if (!isMainAdminRole(activeRole)) {
-      if (isAssistantAdminRole(activeRole)) {
-        if (existing.uploadedById !== req.profile!.id || existing.publicationStatus === 'published') {
-          res.status(403).json({ error: 'Assistant Admins can only edit their own unpublished PDFs.' });
-          return;
-        }
-      } else if (!perms.canUploadPdfs) {
-        res.status(403).json({ error: 'You do not have permission to edit examination PDFs.' });
+    const existingModule = await resolveExamPdfModule(existing.examinationTypeId);
+    const targetModule =
+      parsed.data.examinationTypeId !== undefined
+        ? await resolveExamPdfModule(parsed.data.examinationTypeId)
+        : existingModule;
+    if (
+      !hasModuleAccess(activeRole, perms, existingModule, 'edit') ||
+      !hasModuleAccess(activeRole, perms, targetModule, 'edit')
+    ) {
+      await logAuditEntry({
+        actorId: req.profile!.id,
+        actorRole: activeRole,
+        action: 'access_denied',
+        entityType: `module:${targetModule}`,
+        entityId: id,
+        details: { action: 'edit', existingModule, targetModule },
+        result: 'denied',
+      });
+      res.status(403).json({
+        error:
+          targetModule === 'put_pdfs' || existingModule === 'put_pdfs'
+            ? 'You do not have permission to edit PUT PDFs.'
+            : 'You do not have permission to edit PYQ PDFs.',
+      });
+      return;
+    }
+    if (!isMainAdminRole(activeRole) && isAssistantAdminRole(activeRole)) {
+      if (existing.uploadedById !== req.profile!.id || existing.publicationStatus === 'published') {
+        res.status(403).json({ error: 'Assistant Admins can only edit their own unpublished PDFs.' });
         return;
       }
     }
@@ -2907,6 +3360,18 @@ router.put('/pyqs/:id', async (req: AuthRequest, res) => {
       nextStatus = 'pending_review';
     }
 
+    const nextSemesterId = parsed.data.semesterId ?? existing.semesterId;
+    const groupResult = await resolveNormalizedFirstYearGroup(
+      parsed.data.firstYearGroup ?? (existing.firstYearGroup as 'common' | 'group_a' | 'group_b'),
+      nextSemesterId,
+      null,
+    );
+    if (!groupResult.ok) {
+      res.status(400).json({ error: groupResult.error });
+      return;
+    }
+    const normalizedFirstYearGroup = groupResult.value;
+
     const [updated] = await db
       .update(previousYearPapers)
       .set({
@@ -2914,8 +3379,9 @@ router.put('/pyqs/:id', async (req: AuthRequest, res) => {
         universityId: parsed.data.universityId ?? existing.universityId,
         courseId: parsed.data.courseId ?? existing.courseId,
         branchId: parsed.data.branchId !== undefined ? parsed.data.branchId : existing.branchId,
-        semesterId: parsed.data.semesterId ?? existing.semesterId,
+        semesterId: nextSemesterId,
         subjectId: parsed.data.subjectId ?? existing.subjectId,
+        firstYearGroup: normalizedFirstYearGroup,
         examinationTypeId: parsed.data.examinationTypeId ?? existing.examinationTypeId,
         examYear: parsed.data.examYear ?? existing.examYear,
         academicSession: parsed.data.academicSession ?? existing.academicSession,
@@ -2957,6 +3423,7 @@ router.delete('/pyqs/:id', async (req: AuthRequest, res) => {
     const [existing] = await db
       .select({
         id: previousYearPapers.id,
+        examinationTypeId: previousYearPapers.examinationTypeId,
         fileUrl: previousYearPapers.fileUrl,
         publicationStatus: previousYearPapers.publicationStatus,
         uploadedById: previousYearPapers.uploadedById,
@@ -2976,6 +3443,25 @@ router.delete('/pyqs/:id', async (req: AuthRequest, res) => {
         req.profile!.permissions as Partial<AdminPermissions> | null,
         req.profile!.accountStatus,
       );
+    const existingModule = await resolveExamPdfModule(existing.examinationTypeId);
+    if (!hasModuleAccess(activeRole, perms, existingModule, 'delete')) {
+      await logAuditEntry({
+        actorId: req.profile!.id,
+        actorRole: activeRole,
+        action: 'access_denied',
+        entityType: `module:${existingModule}`,
+        entityId: id,
+        details: { action: 'delete' },
+        result: 'denied',
+      });
+      res.status(403).json({
+        error:
+          existingModule === 'put_pdfs'
+            ? 'You do not have permission to delete PUT PDFs.'
+            : 'You do not have permission to delete PYQ PDFs.',
+      });
+      return;
+    }
     if (!isMainAdminRole(activeRole)) {
       if (existing.publicationStatus === 'published' && !perms.canDeletePublished) {
         res.status(403).json({ error: 'You do not have permission to delete published papers.' });
@@ -3016,6 +3502,7 @@ router.patch('/pyqs/:id/status', async (req: AuthRequest, res) => {
     const [existing] = await db
       .select({
         id: previousYearPapers.id,
+        examinationTypeId: previousYearPapers.examinationTypeId,
         publicationStatus: previousYearPapers.publicationStatus,
         uploadedById: previousYearPapers.uploadedById,
       })
@@ -3024,6 +3511,28 @@ router.patch('/pyqs/:id/status', async (req: AuthRequest, res) => {
       .limit(1);
     if (!existing) {
       res.status(404).json({ error: 'PYQ not found.' });
+      return;
+    }
+    const existingModule = await resolveExamPdfModule(existing.examinationTypeId);
+    if (
+      !hasModuleAccess(activeRole, perms, existingModule, 'edit') &&
+      !(status === 'published' && perms.canApproveContent)
+    ) {
+      await logAuditEntry({
+        actorId: req.profile!.id,
+        actorRole: activeRole,
+        action: 'access_denied',
+        entityType: `module:${existingModule}`,
+        entityId: id,
+        details: { action: 'status_change', status },
+        result: 'denied',
+      });
+      res.status(403).json({
+        error:
+          existingModule === 'put_pdfs'
+            ? 'You do not have permission to update PUT PDF status.'
+            : 'You do not have permission to update PYQ PDF status.',
+      });
       return;
     }
     if (status === 'published' && isAssistantAdminRole(activeRole)) {
@@ -3735,21 +4244,32 @@ router.get(
         .leftJoin(semesters, eq(profiles.semesterId, semesters.id))
         .orderBy(desc(profiles.createdAt))
         .limit(500);
-      res.json({ users: rows });
+      const seenUserIds = new Set<number>();
+      const uniqueRows = rows.filter((r) => {
+        if (seenUserIds.has(r.id)) return false;
+        seenUserIds.add(r.id);
+        return true;
+      });
+      res.json({
+        users: uniqueRows.map((r) => ({
+          ...r,
+          isFounder: isFounderAccount(r),
+        })),
+      });
     } catch {
       res.status(500).json({ error: 'Could not load users.' });
     }
   },
 );
 
-router.patch('/users/:id/role', requireMainAdmin, async (req: AuthRequest, res) => {
+router.patch('/users/:id/role', requireFounder, async (req: AuthRequest, res) => {
   try {
     const id = Number(req.params['id']);
     if (!Number.isInteger(id) || id <= 0) {
       res.status(400).json({ error: 'Invalid user ID.' });
       return;
     }
-    const role = String(req.body?.role ?? '');
+    const rawRole = String(req.body?.role ?? '');
     if (
       ![
         'super_admin',
@@ -3759,17 +4279,14 @@ router.patch('/users/:id/role', requireMainAdmin, async (req: AuthRequest, res) 
         'content_manager',
         'faculty',
         'student',
-      ].includes(role)
+      ].includes(rawRole)
     ) {
       res.status(400).json({ error: 'Invalid role.' });
       return;
     }
-    if (id === req.profile!.id && role !== 'super_admin') {
-      res.status(400).json({ error: 'You cannot remove your own Main Admin role.' });
-      return;
-    }
+    const role = normalizeRole(rawRole);
     const [existingTarget] = await db
-      .select({ id: profiles.id, role: profiles.role })
+      .select({ id: profiles.id, email: profiles.email, role: profiles.role })
       .from(profiles)
       .where(eq(profiles.id, id))
       .limit(1);
@@ -3777,8 +4294,24 @@ router.patch('/users/:id/role', requireMainAdmin, async (req: AuthRequest, res) 
       res.status(404).json({ error: 'User not found.' });
       return;
     }
-    if (existingTarget.role === 'super_admin' && id !== req.profile!.id) {
-      res.status(403).json({ error: 'The Main Admin account cannot be modified.' });
+    if (isFounderAccount(existingTarget)) {
+      await logAudit(
+        req.profile!.id,
+        'access_denied',
+        'founder_protection',
+        id,
+        { reason: 'founder_role_change_blocked', attemptedRole: role },
+        req.profile!.role,
+        'denied',
+      );
+      res.status(403).json({
+        code: 'FOUNDER_PROTECTED',
+        error: FOUNDER_PROTECTED_MESSAGE,
+      });
+      return;
+    }
+    if (id === req.profile!.id && role !== 'super_admin') {
+      res.status(400).json({ error: 'You cannot remove your own Main Admin role.' });
       return;
     }
 
@@ -3793,6 +4326,7 @@ router.patch('/users/:id/role', requireMainAdmin, async (req: AuthRequest, res) 
           permissions: perms,
           appointedById: role === 'student' ? null : req.profile!.id,
           appointedAt: role === 'student' ? null : now,
+          tokenVersion: sql`${profiles.tokenVersion} + 1`,
           updatedAt: now,
         })
         .where(eq(profiles.id, id))
@@ -3820,7 +4354,7 @@ router.patch('/users/:id/role', requireMainAdmin, async (req: AuthRequest, res) 
       { previousRole: existingTarget.role, role },
       req.profile!.role,
     );
-    res.json({ user: updated });
+    res.json({ user: { ...updated, isFounder: false } });
   } catch {
     res.status(500).json({ error: 'Could not update role.' });
   }
@@ -3833,6 +4367,9 @@ router.get(
   async (req: AuthRequest, res) => {
     try {
       const callerIsMain = isMainAdminRole(getActiveAccessRole(req.profile!));
+      const clearedAtRaw = callerIsMain ? req.profile!.activityViewClearedAt : null;
+      const clearedAt = clearedAtRaw ? new Date(clearedAtRaw) : null;
+
       const baseQuery = db
         .select({
           id: auditLogs.id,
@@ -3851,7 +4388,12 @@ router.get(
         .leftJoin(profiles, eq(auditLogs.actorId, profiles.id));
 
       const rows = callerIsMain
-        ? await baseQuery.orderBy(desc(auditLogs.createdAt)).limit(200)
+        ? clearedAt
+          ? await baseQuery
+              .where(gt(auditLogs.createdAt, clearedAt))
+              .orderBy(desc(auditLogs.createdAt))
+              .limit(200)
+          : await baseQuery.orderBy(desc(auditLogs.createdAt)).limit(200)
         : await baseQuery
             .where(
               sql`(${auditLogs.actorId} = ${req.profile!.id} OR ${auditLogs.actorRole} IN ('assistant_admin', 'content_manager', 'faculty'))`,
@@ -3860,9 +4402,62 @@ router.get(
             .limit(150);
 
       res.set('Cache-Control', 'no-store');
-      res.json({ logs: rows });
+      res.json({
+        logs: rows,
+        activityViewClearedAt: clearedAt ? clearedAt.toISOString() : null,
+      });
     } catch {
       res.status(500).json({ error: 'Could not load audit logs.' });
+    }
+  },
+);
+
+// Super Admin-only: sets a per-admin display cutoff timestamp without deleting or modifying audit_logs
+router.post(
+  '/audit-logs/clear-view',
+  requireRole(['super_admin']),
+  async (req: AuthRequest, res) => {
+    try {
+      const activeRole = getActiveAccessRole(req.profile!);
+      if (!isMainAdminRole(activeRole)) {
+        res.status(403).json({ error: 'Only Main / Super Admin can clear the activity view.' });
+        return;
+      }
+
+      const [tsRow] = await db
+        .select({ now: sql<Date>`clock_timestamp()` })
+        .from(profiles)
+        .where(eq(profiles.id, req.profile!.id))
+        .limit(1);
+      const cutoff = tsRow?.now ? new Date(tsRow.now) : new Date();
+
+      // Append an immutable record at the exact cutoff timestamp so the event is audited
+      // while the strictly greater-than (>) view filter keeps the freshly cleared list empty.
+      await db.insert(auditLogs).values({
+        actorId: req.profile!.id,
+        actorRole: activeRole,
+        action: 'clear_activity_view',
+        entityType: 'audit_view',
+        entityId: req.profile!.id,
+        result: 'success',
+        details: { mode: 'view_cutoff_only', deletedRecords: 0 },
+        createdAt: cutoff,
+      });
+
+      await db
+        .update(profiles)
+        .set({ activityViewClearedAt: cutoff, updatedAt: cutoff })
+        .where(eq(profiles.id, req.profile!.id));
+
+      res.set('Cache-Control', 'no-store');
+      res.json({
+        ok: true,
+        clearedAt: cutoff.toISOString(),
+        message: 'Activity view cleared successfully.',
+      });
+    } catch (error) {
+      console.error('Clear activity view error:', error);
+      res.status(500).json({ error: 'Could not clear activity view.' });
     }
   },
 );
@@ -3939,15 +4534,68 @@ router.get(
   async (_req: AuthRequest, res) => {
     try {
       res.set('Cache-Control', 'no-store');
-      const rows = await db
-        .select()
-        .from(teamMembers)
-        .orderBy(
-          sql`CASE ${teamMembers.memberGroup} WHEN 'founder' THEN 0 WHEN 'team' THEN 1 ELSE 2 END`,
-          asc(teamMembers.displayOrder),
-          asc(teamMembers.id),
-        );
-      res.json({ members: rows });
+      const [rows, adminProfiles] = await Promise.all([
+        db
+          .select()
+          .from(teamMembers)
+          .orderBy(
+            sql`CASE ${teamMembers.memberGroup} WHEN 'founder' THEN 0 WHEN 'team' THEN 1 ELSE 2 END`,
+            asc(teamMembers.displayOrder),
+            asc(teamMembers.id),
+          ),
+        db
+          .select({
+            id: profiles.id,
+            fullName: profiles.fullName,
+            email: profiles.email,
+            avatarUrl: profiles.avatarUrl,
+            role: profiles.role,
+            accountStatus: profiles.accountStatus,
+            permissions: profiles.permissions,
+          })
+          .from(profiles)
+          .where(
+            and(
+              inArray(profiles.role, [...ALL_ADMIN_ROLES]),
+              eq(profiles.accountStatus, 'active'),
+            ),
+          ),
+      ]);
+
+      const founderMemberRow = rows.find((r) => r.memberGroup === 'founder') ?? null;
+
+      const adminTeam = adminProfiles
+        .map((p) => {
+          const founder = isFounderAccount(p);
+          const canonical = founder ? 'super_admin' : normalizeRole(p.role);
+          const perms = resolveEffectivePermissions(
+            canonical,
+            p.permissions as Partial<AdminPermissions> | null,
+            p.accountStatus,
+          );
+          const responsibilities =
+            founder || isMainAdminRole(canonical)
+              ? ['Full System Access']
+              : ADMIN_MODULES.filter((m) => perms.modules?.[m.key]?.enabled).map((m) => m.shortLabel);
+          const roleLabel = getRoleDisplayLabel(canonical);
+          return {
+            id: p.id,
+            name: founder && founderMemberRow?.name ? founderMemberRow.name : p.fullName,
+            avatarUrl:
+              (founder && founderMemberRow?.avatarUrl ? founderMemberRow.avatarUrl : p.avatarUrl) ||
+              null,
+            role: canonical,
+            roleLabel,
+            isFounder: founder,
+            title: founder ? FOUNDER_TITLE : roleLabel,
+            responsibilities,
+            _level: founder ? -1 : getAdminLevel(canonical),
+          };
+        })
+        .sort((a, b) => a._level - b._level || a.id - b.id)
+        .map(({ _level: _ignored, ...rest }) => rest);
+
+      res.json({ members: rows, adminTeam });
     } catch (error) {
       console.error('Admin team list error:', error);
       res.status(500).json({ error: 'Unable to load team members.' });
@@ -3980,7 +4628,8 @@ router.post(
         res.status(400).json({ error: 'Invalid image file. Upload a valid PNG, JPG, or WebP photo.' });
         return;
       }
-      const filename = `team-${crypto.randomUUID()}${ext}`;
+      const optimized = await optimizeAvatarImage(file.buffer, file.mimetype);
+      const filename = `team-${crypto.randomUUID()}${optimized.ext}`;
       const destination = path.resolve(TEAM_AVATARS_DIR, filename);
       if (!destination.startsWith(TEAM_AVATARS_DIR + path.sep)) {
         res.status(403).json({ error: 'Invalid destination path.' });
@@ -3992,15 +4641,15 @@ router.post(
         .insert(storedAvatars)
         .values({
           filename,
-          mimeType: file.mimetype,
-          dataBase64: file.buffer.toString('base64'),
-          sizeBytes: file.buffer.length,
+          mimeType: optimized.mimeType,
+          dataBase64: optimized.buffer.toString('base64'),
+          sizeBytes: optimized.buffer.length,
         })
         .onConflictDoNothing();
 
       try {
         fs.mkdirSync(TEAM_AVATARS_DIR, { recursive: true });
-        fs.writeFileSync(destination, file.buffer);
+        fs.writeFileSync(destination, optimized.buffer);
       } catch {
         // Disk is only a warm cache; PostgreSQL is authoritative.
       }
@@ -4024,6 +4673,34 @@ router.post(
         return;
       }
       const data = parsed.data;
+      const callerIsFounder = isFounderAccount(req.profile);
+      if (data.memberGroup === 'founder' || /\bfounder\b/i.test(data.role)) {
+        if (!callerIsFounder) {
+          await logAudit(
+            req.profile!.id,
+            'access_denied',
+            'team_member',
+            null,
+            { reason: 'non_founder_attempted_founder_entry', attemptedGroup: data.memberGroup },
+            req.profile!.role,
+          );
+          res.status(403).json({ code: 'FOUNDER_PROTECTED', error: FOUNDER_PROTECTED_MESSAGE });
+          return;
+        }
+        const existingFounder = await db
+          .select({ id: teamMembers.id })
+          .from(teamMembers)
+          .where(eq(teamMembers.memberGroup, 'founder'))
+          .limit(1);
+        if (existingFounder.length > 0) {
+          res.status(403).json({
+            code: 'FOUNDER_PROTECTED',
+            error: 'The original Founder of Campus Life is already registered and cannot be duplicated.',
+          });
+          return;
+        }
+      }
+
       const safeAvatar = validateOptionalTeamUrl(data.avatarUrl, true);
       if (safeAvatar === null) {
         res.status(400).json({ error: 'Invalid profile photo URL.' });
@@ -4143,6 +4820,54 @@ router.put(
       }
 
       const data = parsed.data;
+      const callerIsFounder = isFounderAccount(req.profile);
+      const isExistingFounder = existing.memberGroup === 'founder';
+
+      if (isExistingFounder) {
+        if (!callerIsFounder) {
+          await logAudit(
+            req.profile!.id,
+            'access_denied',
+            'team_member',
+            id,
+            { reason: 'non_founder_attempted_founder_edit' },
+            req.profile!.role,
+          );
+          res.status(403).json({ code: 'FOUNDER_PROTECTED', error: FOUNDER_PROTECTED_MESSAGE });
+          return;
+        }
+        if (data.memberGroup !== undefined && data.memberGroup !== 'founder') {
+          res.status(403).json({ code: 'FOUNDER_PROTECTED', error: FOUNDER_PROTECTED_MESSAGE });
+          return;
+        }
+        if (data.isActive === false) {
+          res.status(403).json({
+            code: 'FOUNDER_PROTECTED',
+            error: 'The Founder of Campus Life cannot be hidden from the team display.',
+          });
+          return;
+        }
+      } else {
+        if (
+          data.memberGroup === 'founder' ||
+          (data.role !== undefined && /\bfounder\b/i.test(data.role))
+        ) {
+          await logAudit(
+            req.profile!.id,
+            'access_denied',
+            'team_member',
+            id,
+            { reason: 'attempted_founder_title_assignment' },
+            req.profile!.role,
+          );
+          res.status(403).json({
+            code: 'FOUNDER_PROTECTED',
+            error: 'Vice Admins, Assistant Admins, and Contributors cannot be assigned Founder identity.',
+          });
+          return;
+        }
+      }
+
       const patch: Partial<typeof teamMembers.$inferInsert> = { updatedAt: new Date() };
       if (data.name !== undefined) patch.name = data.name;
       if (data.role !== undefined) patch.role = data.role;
@@ -4201,6 +4926,23 @@ router.delete(
       const id = Number(req.params['id']);
       if (!Number.isInteger(id) || id <= 0) {
         res.status(400).json({ error: 'Invalid team member ID.' });
+        return;
+      }
+      const [existing] = await db.select().from(teamMembers).where(eq(teamMembers.id, id)).limit(1);
+      if (!existing) {
+        res.status(404).json({ error: 'Team member not found.' });
+        return;
+      }
+      if (existing.memberGroup === 'founder') {
+        await logAudit(
+          req.profile!.id,
+          'access_denied',
+          'team_member',
+          id,
+          { reason: 'founder_team_record_delete_blocked' },
+          req.profile!.role,
+        );
+        res.status(403).json({ code: 'FOUNDER_PROTECTED', error: FOUNDER_PROTECTED_MESSAGE });
         return;
       }
       const [deleted] = await db

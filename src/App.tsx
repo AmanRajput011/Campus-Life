@@ -9,23 +9,67 @@ import {
   ResetPasswordPage,
   VerifyEmailPage,
 } from './pages/auth/ForgotResetPages.tsx';
-import { OnboardingPage } from './pages/OnboardingPage.tsx';
-import { DashboardPage } from './pages/DashboardPage.tsx';
-import { SubjectsPage } from './pages/SubjectsPage.tsx';
-import { SyllabusPage } from './pages/SyllabusPage.tsx';
-import { MaterialsPage } from './pages/MaterialsPage.tsx';
-import { ExamsPage } from './pages/ExamsPage.tsx';
-import { QuestionsPage } from './pages/QuestionsPage.tsx';
-import { PyqsPage } from './pages/PyqsPage.tsx';
-import { SavedPage } from './pages/SavedPage.tsx';
-import { NotificationsPage } from './pages/NotificationsPage.tsx';
-import { AnnouncementDetailPage } from './pages/AnnouncementDetailPage.tsx';
-import { ProfilePage } from './pages/ProfilePage.tsx';
-import { AdminConsolePage } from './pages/AdminConsolePage.tsx';
-import { WelcomePage } from './pages/WelcomePage.tsx';
-import { TeamPage } from './pages/TeamPage.tsx';
 import { AppUpdateManager } from './components/pwa/AppUpdateManager.tsx';
 import { hasShownLaunchIntro, markLaunchIntroShown } from './lib/onboarding-intro.ts';
+
+// Lazy-load authenticated & admin routes so initial load stays fast on mobile networks
+const OnboardingPage = React.lazy(() =>
+  import('./pages/OnboardingPage.tsx').then((m) => ({ default: m.OnboardingPage })),
+);
+const DashboardPage = React.lazy(() =>
+  import('./pages/DashboardPage.tsx').then((m) => ({ default: m.DashboardPage })),
+);
+const SubjectsPage = React.lazy(() =>
+  import('./pages/SubjectsPage.tsx').then((m) => ({ default: m.SubjectsPage })),
+);
+const SyllabusPage = React.lazy(() =>
+  import('./pages/SyllabusPage.tsx').then((m) => ({ default: m.SyllabusPage })),
+);
+const MaterialsPage = React.lazy(() =>
+  import('./pages/MaterialsPage.tsx').then((m) => ({ default: m.MaterialsPage })),
+);
+const ExamsPage = React.lazy(() =>
+  import('./pages/ExamsPage.tsx').then((m) => ({ default: m.ExamsPage })),
+);
+const QuestionsPage = React.lazy(() =>
+  import('./pages/QuestionsPage.tsx').then((m) => ({ default: m.QuestionsPage })),
+);
+const PyqsPage = React.lazy(() =>
+  import('./pages/PyqsPage.tsx').then((m) => ({ default: m.PyqsPage })),
+);
+const SavedPage = React.lazy(() =>
+  import('./pages/SavedPage.tsx').then((m) => ({ default: m.SavedPage })),
+);
+const NotificationsPage = React.lazy(() =>
+  import('./pages/NotificationsPage.tsx').then((m) => ({ default: m.NotificationsPage })),
+);
+const AnnouncementDetailPage = React.lazy(() =>
+  import('./pages/AnnouncementDetailPage.tsx').then((m) => ({ default: m.AnnouncementDetailPage })),
+);
+const ProfilePage = React.lazy(() =>
+  import('./pages/ProfilePage.tsx').then((m) => ({ default: m.ProfilePage })),
+);
+const AdminConsolePage = React.lazy(() =>
+  import('./pages/AdminConsolePage.tsx').then((m) => ({ default: m.AdminConsolePage })),
+);
+const WelcomePage = React.lazy(() =>
+  import('./pages/WelcomePage.tsx').then((m) => ({ default: m.WelcomePage })),
+);
+const TeamPage = React.lazy(() =>
+  import('./pages/TeamPage.tsx').then((m) => ({ default: m.TeamPage })),
+);
+const AboutPage = React.lazy(() =>
+  import('./pages/AboutPage.tsx').then((m) => ({ default: m.AboutPage })),
+);
+const FounderPage = React.lazy(() =>
+  import('./pages/FounderPage.tsx').then((m) => ({ default: m.FounderPage })),
+);
+const FeaturesPage = React.lazy(() =>
+  import('./pages/FeaturesPage.tsx').then((m) => ({ default: m.FeaturesPage })),
+);
+const ContactPage = React.lazy(() =>
+  import('./pages/ContactPage.tsx').then((m) => ({ default: m.ContactPage })),
+);
 
 const FullPageLoader: React.FC = () => (
   <div className="safe-pt safe-pb flex min-h-dvh flex-col items-center justify-center bg-[#F8FAFF] px-4 text-[#1454E8]">
@@ -140,6 +184,10 @@ const BYPASS_LAUNCH_INTRO_PATHS = new Set([
   '/reset-password',
   '/verify-email',
   '/team',
+  '/about',
+  '/founder',
+  '/features',
+  '/contact',
 ]);
 
 const RootAuthRedirect: React.FC = () => {
@@ -183,6 +231,25 @@ class AppErrorBoundary extends React.Component<
 
   componentDidCatch(error: Error): void {
     console.error('Campus Life render error:', error);
+    const msg = error?.message || '';
+    const isStaleModuleError =
+      error?.name === 'ChunkLoadError' ||
+      /does not provide an export named/i.test(msg) ||
+      /Failed to fetch dynamically imported module/i.test(msg) ||
+      /Importing a module script failed/i.test(msg);
+
+    if (isStaleModuleError) {
+      const guardKey = 'campus_life_stale_module_reload_at';
+      try {
+        const lastReload = Number(sessionStorage.getItem(guardKey) || '0');
+        if (!Number.isFinite(lastReload) || Date.now() - lastReload > 15_000) {
+          sessionStorage.setItem(guardKey, String(Date.now()));
+          window.location.reload();
+        }
+      } catch {
+        // Ignore storage restrictions; user can tap Reload Campus Life manually
+      }
+    }
   }
 
   private handleReload = () => {
@@ -221,45 +288,51 @@ export default function App() {
     <AppErrorBoundary>
       <BrowserRouter>
         <AuthProvider>
-          <LaunchIntroGate>
-            <Routes>
-              <Route path="/login" element={<PublicOnlyRoute><LoginPage /></PublicOnlyRoute>} />
-              <Route path="/signup" element={<PublicOnlyRoute><RegisterPage /></PublicOnlyRoute>} />
-              <Route path="/forgot-password" element={<ForgotPasswordPage />} />
-              <Route path="/reset-password" element={<ResetPasswordPage />} />
-              <Route path="/verify-email" element={<VerifyEmailPage />} />
+          <React.Suspense fallback={<FullPageLoader />}>
+            <LaunchIntroGate>
+              <Routes>
+                <Route path="/login" element={<PublicOnlyRoute><LoginPage /></PublicOnlyRoute>} />
+                <Route path="/signup" element={<PublicOnlyRoute><RegisterPage /></PublicOnlyRoute>} />
+                <Route path="/forgot-password" element={<ForgotPasswordPage />} />
+                <Route path="/reset-password" element={<ResetPasswordPage />} />
+                <Route path="/verify-email" element={<VerifyEmailPage />} />
 
-              <Route
-                path="/onboarding"
-                element={
-                  <ProtectedRoute requireOnboarding={false}>
-                    <OnboardingPage />
-                  </ProtectedRoute>
-                }
-              />
+                <Route
+                  path="/onboarding"
+                  element={
+                    <ProtectedRoute requireOnboarding={false}>
+                      <OnboardingPage />
+                    </ProtectedRoute>
+                  }
+                />
 
-              <Route path="/dashboard" element={<ProtectedRoute><DashboardPage /></ProtectedRoute>} />
-              <Route path="/subjects" element={<ProtectedRoute><SubjectsPage /></ProtectedRoute>} />
-              <Route path="/syllabus" element={<ProtectedRoute><SyllabusPage /></ProtectedRoute>} />
-              <Route path="/materials" element={<ProtectedRoute><MaterialsPage /></ProtectedRoute>} />
-              <Route path="/exams" element={<ProtectedRoute><ExamsPage /></ProtectedRoute>} />
-              <Route path="/questions" element={<ProtectedRoute><QuestionsPage /></ProtectedRoute>} />
-              <Route path="/pyqs" element={<ProtectedRoute><PyqsPage /></ProtectedRoute>} />
-              <Route path="/saved" element={<ProtectedRoute><SavedPage /></ProtectedRoute>} />
-              <Route path="/notifications" element={<ProtectedRoute><NotificationsPage /></ProtectedRoute>} />
-              <Route path="/announcements/:id" element={<ProtectedRoute><AnnouncementDetailPage /></ProtectedRoute>} />
-              <Route path="/profile" element={<ProtectedRoute><ProfilePage /></ProtectedRoute>} />
+                <Route path="/dashboard" element={<ProtectedRoute><DashboardPage /></ProtectedRoute>} />
+                <Route path="/subjects" element={<ProtectedRoute><SubjectsPage /></ProtectedRoute>} />
+                <Route path="/syllabus" element={<ProtectedRoute><SyllabusPage /></ProtectedRoute>} />
+                <Route path="/materials" element={<ProtectedRoute><MaterialsPage /></ProtectedRoute>} />
+                <Route path="/exams" element={<ProtectedRoute><ExamsPage /></ProtectedRoute>} />
+                <Route path="/questions" element={<ProtectedRoute><QuestionsPage /></ProtectedRoute>} />
+                <Route path="/pyqs" element={<ProtectedRoute><PyqsPage /></ProtectedRoute>} />
+                <Route path="/saved" element={<ProtectedRoute><SavedPage /></ProtectedRoute>} />
+                <Route path="/notifications" element={<ProtectedRoute><NotificationsPage /></ProtectedRoute>} />
+                <Route path="/announcements/:id" element={<ProtectedRoute><AnnouncementDetailPage /></ProtectedRoute>} />
+                <Route path="/profile" element={<ProtectedRoute><ProfilePage /></ProtectedRoute>} />
 
-              <Route path="/welcome" element={<WelcomePage />} />
-              <Route path="/team" element={<TeamPage />} />
+                <Route path="/welcome" element={<WelcomePage />} />
+                <Route path="/about" element={<AboutPage />} />
+                <Route path="/founder" element={<FounderPage />} />
+                <Route path="/features" element={<FeaturesPage />} />
+                <Route path="/contact" element={<ContactPage />} />
+                <Route path="/team" element={<TeamPage />} />
 
-              <Route path="/admin" element={<AdminRoute><AdminConsolePage /></AdminRoute>} />
-              <Route path="/admin/*" element={<AdminRoute><AdminConsolePage /></AdminRoute>} />
+                <Route path="/admin" element={<AdminRoute><AdminConsolePage /></AdminRoute>} />
+                <Route path="/admin/*" element={<AdminRoute><AdminConsolePage /></AdminRoute>} />
 
-              <Route path="/" element={<RootAuthRedirect />} />
-              <Route path="*" element={<Navigate to="/" replace />} />
-            </Routes>
-          </LaunchIntroGate>
+                <Route path="/" element={<RootAuthRedirect />} />
+                <Route path="*" element={<Navigate to="/" replace />} />
+              </Routes>
+            </LaunchIntroGate>
+          </React.Suspense>
           <AppUpdateManager />
         </AuthProvider>
       </BrowserRouter>

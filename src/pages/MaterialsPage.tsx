@@ -29,12 +29,16 @@ import { CAMPUS_ASSETS } from '../lib/assets.ts';
 import { useAuth } from '../contexts/AuthContext.tsx';
 import {
   formatAcademicProfileLine,
+  formatSemesterOptionLabel,
   formatUnitLabel,
   getCleanUnitTitle,
+  getFirstYearGroupLabel,
   getProfileScopeKey,
   hasCompleteAcademicProfile,
+  isFirstYearContext,
   resolveSubjectCategory,
   SUBJECT_CATEGORY_LABELS,
+  type FirstYearGroup,
   type StudyMaterialItem,
   type SubjectCategory,
   type SubjectItem,
@@ -66,6 +70,8 @@ interface SubjectGroup {
   subjectCode: string | null;
   subjectCategory: SubjectCategory;
   semesterLabel: string | null;
+  yearNumber: number | null;
+  firstYearGroup: FirstYearGroup | null;
   units: UnitGroup[];
   totalNotes: number;
 }
@@ -323,6 +329,8 @@ export const MaterialsPage: React.FC = () => {
             subjectCode: item.subjectCode || null,
             subjectCategory: resolveSubjectCategory(item),
             semesterLabel: item.semesterLabel || null,
+            yearNumber: item.yearNumber ?? null,
+            firstYearGroup: item.firstYearGroup ?? null,
           },
           unitMap: new Map<string, UnitGroup>(),
           totalNotes: 0,
@@ -653,7 +661,7 @@ export const MaterialsPage: React.FC = () => {
                     <option value="all">All Semesters</option>
                     {courseSemesters.map((s) => (
                       <option key={s.id} value={String(s.id)}>
-                        {s.label}
+                        {formatSemesterOptionLabel(s)}
                         {String(s.id) === defaultSemesterId ? ' (Current)' : ''}
                       </option>
                     ))}
@@ -676,7 +684,13 @@ export const MaterialsPage: React.FC = () => {
                   <span className="text-[11px] text-[#4A608A]">
                     Auto-filtered to{' '}
                     <strong className="text-[#17366F]">
-                      {profile?.semesterLabel || 'your current semester'}
+                      {profile?.semesterLabel
+                        ? formatSemesterOptionLabel({
+                            label: profile.semesterLabel,
+                            assignedGroup:
+                              profile.semesterAssignedGroup ?? profile.firstYearGroup,
+                          })
+                        : 'your current semester'}
                     </strong>
                   </span>
                   {courseSemesters.length > 1 && (
@@ -781,6 +795,9 @@ export const MaterialsPage: React.FC = () => {
                               {[
                                 subject.subjectCode,
                                 SUBJECT_CATEGORY_LABELS[subject.subjectCategory],
+                                subject.yearNumber === 1
+                                  ? getFirstYearGroupLabel(subject.firstYearGroup)
+                                  : null,
                                 subject.semesterLabel,
                                 `${subject.units.length} ${subject.units.length === 1 ? 'unit' : 'units'}`,
                                 `${subject.totalNotes} ${subject.totalNotes === 1 ? 'note' : 'notes'}`,

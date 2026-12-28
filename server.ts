@@ -7,9 +7,16 @@ import authRoutes, { cleanupExpiredAuthRecords } from './src/routes/auth.ts';
 import academicRoutes from './src/routes/academic.ts';
 import notificationsRoutes from './src/routes/notifications.ts';
 import adminRoutes, { UPLOADS_DIR } from './src/routes/admin.ts';
-import { eq } from 'drizzle-orm';
+import { eq, inArray, sql } from 'drizzle-orm';
 import { db, warmupDbConnection } from './src/db/index.ts';
-import { previousYearPapers, studyMaterials } from './src/db/schema.ts';
+import {
+  academicYears,
+  previousYearPapers,
+  semesters,
+  storedFiles,
+  studyMaterials,
+  subjects,
+} from './src/db/schema.ts';
 import {
   ADMIN_ROLES,
   getActiveAccessRole,
@@ -17,6 +24,7 @@ import {
   type AuthRequest,
 } from './src/middleware/auth.ts';
 import { securityHeaders } from './src/middleware/security.ts';
+import { isSessionSecretConfigured } from './src/lib/auth-security.ts';
 import {
   getPublicVersionPayload,
   getSwCacheVersion,
@@ -35,6 +43,24 @@ async function startServer() {
   app.use(securityHeaders);
   app.use(express.json({ limit: '5mb' }));
   app.use(express.urlencoded({ extended: true }));
+
+  // Operational health check endpoint (verifies database connectivity without exposing secrets)
+  app.get('/api/health', async (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    try {
+      await db.execute(sql`SELECT 1`);
+      res.status(200).json({
+        status: 'ok',
+        database: 'connected',
+        uptimeSeconds: Math.floor(process.uptime()),
+      });
+    } catch {
+      res.status(503).json({
+        status: 'degraded',
+        database: 'unavailable',
+      });
+    }
+  });
 
   // Public read-only version endpoint (never cached, zero sensitive data)
   app.get('/api/version', async (_req, res) => {
@@ -86,6 +112,39 @@ async function startServer() {
     res.sendFile(manifestPath);
   });
 
+  app.get('/google31a65208eaf0efb3.html', (_req, res) => {
+    const verificationPath = path.join(pwaAssetDir, 'google31a65208eaf0efb3.html');
+    if (!fs.existsSync(verificationPath)) {
+      res.status(404).end();
+      return;
+    }
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.sendFile(verificationPath, { etag: false });
+  });
+
+  app.get('/sitemap.xml', (_req, res) => {
+    const sitemapPath = path.join(pwaAssetDir, 'sitemap.xml');
+    if (!fs.existsSync(sitemapPath)) {
+      res.status(404).end();
+      return;
+    }
+    res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.sendFile(sitemapPath);
+  });
+
+  app.get('/robots.txt', (_req, res) => {
+    const robotsPath = path.join(pwaAssetDir, 'robots.txt');
+    if (!fs.existsSync(robotsPath)) {
+      res.status(404).end();
+      return;
+    }
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.sendFile(robotsPath);
+  });
+
   app.get('/sw.js', (_req, res) => {
     const swPath = path.join(pwaAssetDir, 'sw.js');
     if (!fs.existsSync(swPath)) {
@@ -122,9 +181,19 @@ async function startServer() {
         res.status(403).json({ error: 'Access denied.' });
         return;
       }
-      if (!fs.existsSync(resolvedPath)) {
-        res.status(404).json({ error: 'File not found.' });
-        return;
+      const existsOnDisk = fs.existsSync(resolvedPath);
+      let dbFileRow: { mimeType: string; dataBase64: string } | undefined;
+      if (!existsOnDisk) {
+        const rows = await db
+          .select({ mimeType: storedFiles.mimeType, dataBase64: storedFiles.dataBase64 })
+          .from(storedFiles)
+          .where(eq(storedFiles.filename, rawName))
+          .limit(1);
+        dbFileRow = rows[0];
+        if (!dbFileRow) {
+          res.status(404).json({ error: 'File not found.' });
+          return;
+        }
       }
 
       const fileUrl = `/api/files/${rawName}`;
@@ -136,7 +205,10 @@ async function startServer() {
             universityId: studyMaterials.universityId,
             courseId: studyMaterials.courseId,
             branchId: studyMaterials.branchId,
+            academicYearId: studyMaterials.academicYearId,
             semesterId: studyMaterials.semesterId,
+            subjectId: studyMaterials.subjectId,
+            firstYearGroup: studyMaterials.firstYearGroup,
             fileName: studyMaterials.fileName,
             mimeType: studyMaterials.mimeType,
           })
@@ -150,6 +222,8 @@ async function startServer() {
             courseId: previousYearPapers.courseId,
             branchId: previousYearPapers.branchId,
             semesterId: previousYearPapers.semesterId,
+            subjectId: previousYearPapers.subjectId,
+            firstYearGroup: previousYearPapers.firstYearGroup,
             fileName: previousYearPapers.fileName,
           })
           .from(previousYearPapers)
@@ -163,8 +237,104 @@ async function startServer() {
         matRows[0] || pyqRows[0];
 
       if (!isAdmin) {
+        const subjectIds = Array.from(
+          new Set(
+            [...matRows, ...pyqRows]
+              .map((r) => r.subjectId)
+              .filter((v): v is number => typeof v === 'number' && v > 0),
+          ),
+        );
+        const semIdsToCheck = Array.from(
+          new Set(
+            [
+              ...matRows.map((r) => r.semesterId),
+              ...pyqRows.map((r) => r.semesterId),
+              profile.semesterId,
+            ].filter((v): v is number => typeof v === 'number' && v > 0),
+          ),
+        );
+        const yearIdsToCheck = Array.from(
+          new Set(
+            [...matRows.map((r) => r.academicYearId), profile.academicYearId].filter(
+              (v): v is number => typeof v === 'number' && v > 0,
+            ),
+          ),
+        );
+
+        const [subjRows, semRows] = await Promise.all([
+          subjectIds.length
+            ? db
+                .select({
+                  id: subjects.id,
+                  semesterId: subjects.semesterId,
+                  firstYearGroup: subjects.firstYearGroup,
+                })
+                .from(subjects)
+                .where(inArray(subjects.id, subjectIds))
+            : Promise.resolve([]),
+          semIdsToCheck.length
+            ? db
+                .select({
+                  id: semesters.id,
+                  academicYearId: semesters.academicYearId,
+                })
+                .from(semesters)
+                .where(inArray(semesters.id, semIdsToCheck))
+            : Promise.resolve([]),
+        ]);
+
+        const allYearIds = Array.from(
+          new Set([
+            ...yearIdsToCheck,
+            ...semRows.map((s) => s.academicYearId),
+          ]),
+        );
+        const yearRows = allYearIds.length
+          ? await db
+              .select({ id: academicYears.id, yearNumber: academicYears.yearNumber })
+              .from(academicYears)
+              .where(inArray(academicYears.id, allYearIds))
+          : [];
+
+        const yearNumberMap = new Map(yearRows.map((y) => [y.id, y.yearNumber]));
+        const semYearMap = new Map(semRows.map((s) => [s.id, s.academicYearId]));
+        const subjMap = new Map(subjRows.map((s) => [s.id, s]));
+
+        const studentYearId =
+          profile.academicYearId ||
+          (profile.semesterId ? semYearMap.get(profile.semesterId) ?? null : null);
+        const isStudentFirstYear = Boolean(
+          studentYearId && yearNumberMap.get(studentYearId) === 1,
+        );
+        const studentGroup =
+          isStudentFirstYear &&
+          (profile.firstYearGroup === 'group_a' || profile.firstYearGroup === 'group_b')
+            ? profile.firstYearGroup
+            : null;
+
+        const isGroupAllowed = (rec: {
+          academicYearId?: number | null;
+          semesterId?: number | null;
+          subjectId?: number | null;
+          firstYearGroup?: string | null;
+        }): boolean => {
+          const subj = rec.subjectId ? subjMap.get(rec.subjectId) : undefined;
+          const recYearId =
+            rec.academicYearId ??
+            (rec.semesterId ? semYearMap.get(rec.semesterId) ?? null : null) ??
+            (subj ? semYearMap.get(subj.semesterId) ?? null : null);
+          const isRecordFirstYear = Boolean(recYearId && yearNumberMap.get(recYearId) === 1);
+          if (!isRecordFirstYear) return true;
+
+          if (!isStudentFirstYear || !studentGroup) return false;
+          if (rec.firstYearGroup !== studentGroup) return false;
+          if (subj && subj.firstYearGroup !== studentGroup) return false;
+          return true;
+        };
+
         const allowedMat = matRows.find((m) => {
           if (m.publicationStatus !== 'published') return false;
+          if (!isGroupAllowed(m)) return false;
           if (m.materialType === 'syllabus') {
             if (m.universityId && profile.universityId && m.universityId !== profile.universityId) return false;
             if (m.courseId && profile.courseId && m.courseId !== profile.courseId) return false;
@@ -178,6 +348,7 @@ async function startServer() {
 
         const allowedPyq = pyqRows.find((p) => {
           if (p.publicationStatus !== 'published') return false;
+          if (!isGroupAllowed(p)) return false;
           if (!profile.universityId || p.universityId !== profile.universityId) return false;
           if (profile.courseId && p.courseId !== profile.courseId) return false;
           if (p.branchId && profile.branchId && p.branchId !== profile.branchId) return false;
@@ -231,6 +402,19 @@ async function startServer() {
       res.setHeader('Expires', '0');
       res.setHeader('X-Content-Type-Options', 'nosniff');
 
+      if (dbFileRow) {
+        const fileBuf = Buffer.from(dbFileRow.dataBase64, 'base64');
+        try {
+          fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+          fs.writeFileSync(resolvedPath, fileBuf);
+        } catch {
+          // Warm cache write failure is non-fatal
+        }
+        res.setHeader('Content-Length', String(fileBuf.length));
+        res.send(fileBuf);
+        return;
+      }
+
       res.sendFile(resolvedPath, { etag: false }, (err) => {
         if (err && !res.headersSent) {
           console.error('File sendFile error:', err);
@@ -281,6 +465,11 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Campus Life server listening on http://0.0.0.0:${PORT}`);
+    if (isProduction && !isSessionSecretConfigured()) {
+      console.error(
+        'CRITICAL SECURITY WARNING: SESSION_SECRET is not configured with 32+ characters in production. Set SESSION_SECRET in environment secrets immediately.',
+      );
+    }
     void warmupDbConnection();
     void syncCurrentReleaseRecord();
     void cleanupExpiredAuthRecords();

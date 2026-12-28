@@ -1,4 +1,4 @@
-import type { AccountStatus, AdminPermissions } from './rbac.ts';
+import { CANONICAL_ROLE_OPTIONS, type AccountStatus, type AdminPermissions } from './rbac.ts';
 
 export type { AccountStatus, AdminPermissions };
 
@@ -58,6 +58,81 @@ export const GENDER_OPTIONS: { value: StudentGender; label: string }[] = [
   { value: 'prefer_not_to_say', label: 'Prefer not to say' },
 ];
 
+export type FirstYearGroup = 'common' | 'group_a' | 'group_b';
+export type StudentFirstYearGroup = 'group_a' | 'group_b';
+
+export const FIRST_YEAR_GROUP_LABELS: Record<StudentFirstYearGroup, string> = {
+  group_a: 'Group A',
+  group_b: 'Group B',
+};
+
+export const FIRST_YEAR_STUDENT_GROUP_OPTIONS: {
+  value: StudentFirstYearGroup;
+  label: string;
+  description: string;
+}[] = [
+  {
+    value: 'group_a',
+    label: 'Group A',
+    description: 'Shows Group A subjects, syllabus, notes, PYQs, and questions.',
+  },
+  {
+    value: 'group_b',
+    label: 'Group B',
+    description: 'Shows Group B subjects, syllabus, notes, PYQs, and questions.',
+  },
+];
+
+export const FIRST_YEAR_RESOURCE_GROUP_OPTIONS: {
+  value: StudentFirstYearGroup;
+  label: string;
+}[] = [
+  { value: 'group_a', label: 'Group A' },
+  { value: 'group_b', label: 'Group B' },
+];
+
+export function isFirstYearLabel(label?: string | null): boolean {
+  if (!label) return false;
+  const normalized = label.trim().toLowerCase();
+  return (
+    normalized === '1st year' ||
+    normalized === 'first year' ||
+    normalized === 'year 1' ||
+    normalized.startsWith('1st ')
+  );
+}
+
+export function isFirstYearContext(input: {
+  yearNumber?: number | null;
+  yearLabel?: string | null;
+  semesterNumber?: number | null;
+}): boolean {
+  if (typeof input.yearNumber === 'number') return input.yearNumber === 1;
+  if (typeof input.semesterNumber === 'number') {
+    return input.semesterNumber === 1 || input.semesterNumber === 2;
+  }
+  return isFirstYearLabel(input.yearLabel);
+}
+
+export function getFirstYearGroupLabel(group?: string | null): string {
+  if (group === 'group_a') return 'Group A';
+  if (group === 'group_b') return 'Group B';
+  return '';
+}
+
+export function formatSemesterOptionLabel(semester: {
+  label: string;
+  assignedGroup?: string | null;
+}): string {
+  const baseLabel = (semester.label ?? '').trim();
+  const groupLabel = getFirstYearGroupLabel(semester.assignedGroup);
+  if (!groupLabel) return baseLabel;
+  if (baseLabel.toLowerCase().includes(groupLabel.toLowerCase())) {
+    return baseLabel;
+  }
+  return `${baseLabel} (${groupLabel})`;
+}
+
 export interface UserProfile {
   id: number;
   authProvider: string;
@@ -69,6 +144,7 @@ export interface UserProfile {
   role: UserRole;
   adminLevel?: 0 | 1 | 2 | 3;
   isMainAdmin?: boolean;
+  isFounder?: boolean;
   accountStatus?: AccountStatus;
   permissions?: AdminPermissions;
   appointedAt?: string | null;
@@ -81,6 +157,8 @@ export interface UserProfile {
   branchId: number | null;
   academicYearId: number | null;
   semesterId: number | null;
+  firstYearGroup?: StudentFirstYearGroup | null;
+  semesterAssignedGroup?: StudentFirstYearGroup | null;
   academicSession: string | null;
   notificationPrefs: NotificationPrefs;
   universityName?: string | null;
@@ -90,6 +168,7 @@ export interface UserProfile {
   branchName?: string | null;
   branchShortName?: string | null;
   yearLabel?: string | null;
+  yearNumber?: number | null;
   semesterLabel?: string | null;
   hasPassword?: boolean;
   createdAt?: string | null;
@@ -152,6 +231,7 @@ export interface Semester {
   academicYearId: number;
   semesterNumber: number;
   label: string;
+  assignedGroup?: StudentFirstYearGroup | null;
 }
 
 export interface ExaminationType {
@@ -222,10 +302,12 @@ export interface SubjectItem {
   subjectCategory?: SubjectCategory;
   electiveAllBranches?: boolean;
   isSharedFirstYear: boolean;
+  firstYearGroup?: FirstYearGroup | null;
   description: string | null;
   branchIds?: number[];
   semesterLabel?: string;
   yearLabel?: string;
+  yearNumber?: number | null;
   courseShortName?: string;
   materialCount?: number;
   questionCount?: number;
@@ -244,6 +326,7 @@ export interface StudyMaterialItem {
   academicYearId?: number | null;
   semesterId: number | null;
   subjectId: number | null;
+  firstYearGroup?: FirstYearGroup | null;
   unitId: number | null;
   topicId: number | null;
   examinationTypeId: number | null;
@@ -292,6 +375,7 @@ export interface ImportantQuestionItem {
   branchId: number | null;
   semesterId: number;
   subjectId: number;
+  firstYearGroup?: FirstYearGroup | null;
   unitId: number | null;
   examinationTypeId: number | null;
   questionText: string;
@@ -305,6 +389,8 @@ export interface ImportantQuestionItem {
   unitNumber?: number | null;
   unitTitle?: string | null;
   examTypeName?: string | null;
+  semesterLabel?: string | null;
+  yearNumber?: number | null;
   answerText?: string | null;
   explanation?: string | null;
   isBookmarked?: boolean;
@@ -318,6 +404,7 @@ export interface PyqItem {
   branchId: number | null;
   semesterId: number;
   subjectId: number;
+  firstYearGroup?: FirstYearGroup | null;
   examinationTypeId: number | null;
   examYear: number;
   academicSession: string;
@@ -332,6 +419,7 @@ export interface PyqItem {
   examTypeName?: string | null;
   examTypeCode?: string | null;
   semesterLabel?: string | null;
+  yearNumber?: number | null;
   uploadedById?: number | null;
 }
 
@@ -422,6 +510,7 @@ export interface ManagedAdminRow {
   email: string;
   avatarUrl: string | null;
   role: UserRole;
+  isFounder?: boolean;
   adminLevel: 1 | 2 | 3;
   accountStatus: AccountStatus;
   permissions: AdminPermissions;
@@ -452,6 +541,9 @@ export interface AdminManagementOverview {
   totalAdmins: number;
   totalViceAdmins: number;
   totalAssistantAdmins: number;
+  activeAssistantAdmins?: number;
+  assignedModules?: number;
+  totalAssignedResponsibilities?: number;
   pendingApprovals: number;
   publishedNotices: number;
   pendingInvitations: number;
@@ -574,15 +666,9 @@ export const STUDENT_MATERIAL_TABS: {
   { key: 'pyqs', label: 'PYQs' },
 ];
 
-export const ROLE_LABELS: Record<string, string> = {
-  super_admin: 'Main Admin',
-  vice_admin: 'Vice Admin',
-  assistant_admin: 'Assistant Admin',
-  university_admin: 'Vice Admin',
-  content_manager: 'Assistant Admin',
-  faculty: 'Assistant Admin',
-  student: 'Student',
-};
+export const ROLE_LABELS: Record<string, string> = Object.fromEntries(
+  CANONICAL_ROLE_OPTIONS.map((opt) => [opt.value, opt.label]),
+);
 
 export function isAdminRole(role?: string | null): boolean {
   return (
@@ -604,6 +690,7 @@ export function getProfileScopeKey(profile?: UserProfile | null): string {
     profile.branchId ?? 0,
     profile.academicYearId ?? 0,
     profile.semesterId ?? 0,
+    profile.firstYearGroup ?? 'none',
   ].join(':');
 }
 
@@ -624,12 +711,22 @@ export function hasCompleteAcademicProfile(
 
 export function formatAcademicProfileLine(profile?: UserProfile | null): string {
   if (!profile) return '';
+  const isFirstYear =
+    profile.yearNumber === 1 || isFirstYearLabel(profile.yearLabel);
+  const resolvedGroup =
+    profile.semesterAssignedGroup ?? (isFirstYear ? profile.firstYearGroup : null);
+  const formattedSemester = profile.semesterLabel
+    ? formatSemesterOptionLabel({
+        label: profile.semesterLabel,
+        assignedGroup: resolvedGroup,
+      })
+    : null;
   return [
     profile.universityName,
     profile.courseShortName,
     profile.branchShortName,
     profile.yearLabel,
-    profile.semesterLabel,
+    formattedSemester,
   ]
     .filter(Boolean)
     .join(' · ');
@@ -710,8 +807,19 @@ export interface TeamMemberItem {
   updatedAt?: string;
 }
 
+export interface AdminHierarchyMember {
+  id: number;
+  name: string;
+  avatarUrl: string | null;
+  role: string;
+  roleLabel: string;
+  isFounder: boolean;
+  title: string;
+  responsibilities?: string[];
+}
+
 export const TEAM_GROUP_LABELS: Record<TeamMemberGroup, string> = {
-  founder: 'Founder & Lead Developer',
+  founder: 'Founder & Lead Developer of Campus Life',
   team: 'Project Team & Helpers',
   contributor: 'Contributors',
 };

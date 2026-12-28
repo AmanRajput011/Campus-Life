@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { useLocation, useNavigate } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
   ArrowRight,
   BookOpen,
@@ -18,6 +18,7 @@ import { TeamShowcase } from '../components/team/TeamShowcase.tsx';
 import { useAuth } from '../contexts/AuthContext.tsx';
 import { CAMPUS_ASSETS } from '../lib/assets.ts';
 import { markLaunchIntroShown } from '../lib/onboarding-intro.ts';
+import { useSeoMetadata } from '../lib/seo.ts';
 import type { TeamMemberItem } from '../lib/types.ts';
 
 interface SplashScreenProps {
@@ -234,6 +235,13 @@ export interface WelcomePageProps {
 }
 
 export const WelcomePage: React.FC<WelcomePageProps> = ({ onComplete }) => {
+  useSeoMetadata({
+    title: 'Campus Life – Academic Notes, Syllabus & PYQs',
+    description:
+      'Campus Life is a student-focused academic platform providing syllabus, subjects, unit-wise notes, study materials, important questions, previous-year question papers, and academic updates. Founded & developed by Aman Rajput.',
+    canonicalPath: '/',
+    robots: 'index, follow',
+  });
   const navigate = useNavigate();
   const location = useLocation();
   const { profile, loading: authLoading } = useAuth();
@@ -320,7 +328,7 @@ export const WelcomePage: React.FC<WelcomePageProps> = ({ onComplete }) => {
   const hiddenMembers = hasOverflowMembers ? members.slice(2) : [];
 
   return (
-    <div className="safe-pt safe-pb safe-px relative flex h-dvh max-h-dvh w-full flex-col overflow-hidden bg-gradient-to-b from-[#F4F8FF] via-[#FFFFFF] to-[#EEF4FF] text-[#102A66]">
+    <div className="safe-pt safe-pb safe-px relative flex min-h-dvh w-full flex-col overflow-x-clip bg-gradient-to-b from-[#F4F8FF] via-[#FFFFFF] to-[#EEF4FF] text-[#102A66] lg:h-dvh lg:max-h-dvh lg:overflow-hidden">
       {/* Subtle decorative ambient blobs */}
       <div
         aria-hidden="true"
@@ -331,9 +339,9 @@ export const WelcomePage: React.FC<WelcomePageProps> = ({ onComplete }) => {
         className="pointer-events-none absolute -left-24 bottom-10 h-60 w-60 rounded-full bg-[#FFC83D]/14 blur-3xl"
       />
 
-      <div className="relative z-10 mx-auto flex h-full w-full max-w-5xl flex-col justify-between px-4 py-[clamp(4px,1dvh,12px)] sm:px-6 lg:px-8">
-        {/* 1. TOP BRANDING (~12% height) */}
-        <header className="cl-enter flex basis-[12%] min-h-[44px] w-full shrink-0 items-center justify-between gap-3">
+      <div className="relative z-10 mx-auto flex min-h-0 w-full max-w-5xl flex-1 flex-col justify-between gap-3 px-4 py-3 sm:px-6 lg:h-full lg:gap-0 lg:py-[clamp(6px,1.2dvh,14px)] lg:px-8">
+        {/* 1. TOP BRANDING (~12% height on desktop) */}
+        <header className="cl-enter flex min-h-[44px] w-full shrink-0 items-center justify-between gap-3 lg:basis-[12%]">
           <div className="flex min-w-0 items-center gap-2.5">
             <img
               src={CAMPUS_LOGO_URL}
@@ -360,14 +368,14 @@ export const WelcomePage: React.FC<WelcomePageProps> = ({ onComplete }) => {
           </button>
         </header>
 
-        {/* Middle Showcase: Stacked 25% + 15% on mobile/tablet, harmonious 2-col 40% on desktop */}
-        <div className="flex basis-[40%] min-h-0 shrink w-full flex-col lg:grid lg:grid-cols-12 lg:items-center lg:gap-10">
-          {/* 2. HERO ILLUSTRATION (~25% of screen height on mobile) */}
+        {/* Middle Showcase: Stacked on mobile/tablet, harmonious 2-col 40% on desktop */}
+        <div className="flex w-full flex-col gap-2 lg:grid lg:basis-[40%] lg:min-h-0 lg:shrink lg:grid-cols-12 lg:items-center lg:gap-10">
+          {/* 2. HERO ILLUSTRATION */}
           <div
-            className="cl-enter flex basis-[62.5%] min-h-0 w-full items-center justify-center py-[0.6dvh] lg:order-2 lg:col-span-6 lg:h-full lg:basis-auto"
+            className="cl-enter flex min-h-0 w-full items-center justify-center py-1 lg:order-2 lg:col-span-6 lg:h-full lg:py-[0.6dvh]"
             style={{ animationDelay: '70ms' }}
           >
-            <div className="relative flex h-full w-auto max-w-full items-center justify-center overflow-hidden rounded-[22px] border border-[#DCE5F5]/80 bg-gradient-to-br from-[#F4F8FF] to-[#E3EEFF] shadow-[0_14px_34px_-14px_rgba(16,42,102,0.22)] lg:aspect-[16/9] lg:h-auto lg:max-h-full lg:w-full lg:rounded-[28px]">
+            <div className="relative flex h-full max-h-[25dvh] w-auto max-w-full items-center justify-center overflow-hidden rounded-[22px] border border-[#DCE5F5]/80 bg-gradient-to-br from-[#F4F8FF] to-[#E3EEFF] shadow-[0_14px_34px_-14px_rgba(16,42,102,0.22)] lg:aspect-[16/9] lg:h-auto lg:max-h-full lg:w-full lg:rounded-[28px]">
               {!heroImgFailed ? (
                 <img
                   src={CAMPUS_ASSETS.welcomeHoodieRobot3d}
@@ -384,9 +392,9 @@ export const WelcomePage: React.FC<WelcomePageProps> = ({ onComplete }) => {
             </div>
           </div>
 
-          {/* 3. WELCOME MESSAGE (~15% of screen height on mobile) */}
+          {/* 3. WELCOME MESSAGE */}
           <section
-            className="cl-enter flex basis-[37.5%] min-h-0 w-full flex-col items-center justify-center text-center lg:order-1 lg:col-span-6 lg:items-start lg:text-left"
+            className="cl-enter flex min-h-0 w-full flex-col items-center justify-center text-center lg:order-1 lg:col-span-6 lg:items-start lg:text-left"
             style={{ animationDelay: '130ms' }}
           >
             <p className="font-heading text-[clamp(11px,1.55dvh,15px)] font-bold tracking-wide text-[#1454E8] uppercase">
@@ -404,9 +412,9 @@ export const WelcomePage: React.FC<WelcomePageProps> = ({ onComplete }) => {
           </section>
         </div>
 
-        {/* 4. MEET THE TEAM (~25% height) */}
+        {/* 4. MEET THE TEAM (~25% height on desktop) */}
         <section
-          className="cl-enter flex basis-[25%] min-h-0 w-full flex-col items-center justify-center py-[0.6dvh]"
+          className="cl-enter flex min-h-0 w-full flex-col items-center justify-center py-1 lg:basis-[25%] lg:py-[0.6dvh]"
           style={{ animationDelay: '190ms' }}
         >
           <div className="mb-[0.8dvh] text-center">
@@ -441,21 +449,28 @@ export const WelcomePage: React.FC<WelcomePageProps> = ({ onComplete }) => {
             <button
               type="button"
               onClick={() => setMoreOpen(true)}
-              className="group flex w-full max-w-sm items-center gap-3.5 rounded-2xl border border-[#1454E8]/15 bg-white px-4 py-[clamp(8px,1.5dvh,14px)] text-left shadow-[0_10px_26px_-12px_rgba(20,84,232,0.22)] transition hover:border-[#1454E8]/35 cursor-pointer sm:max-w-md"
+              className="group flex w-full max-w-sm items-center gap-3.5 rounded-2xl border border-[#1454E8]/20 bg-white px-4 py-[clamp(8px,1.5dvh,14px)] text-left shadow-[0_10px_26px_-12px_rgba(20,84,232,0.22)] transition hover:border-[#1454E8]/40 cursor-pointer sm:max-w-md"
             >
               <CompactAvatar
                 member={members[0]}
-                sizeClass="h-[clamp(42px,6.4dvh,56px)] w-[clamp(42px,6.4dvh,56px)]"
+                sizeClass="h-[clamp(44px,6.6dvh,58px)] w-[clamp(44px,6.6dvh,58px)]"
                 ringClass="ring-2 ring-[#FFC83D]"
                 textClass="text-[clamp(14px,2.1dvh,18px)]"
               />
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-1 text-[clamp(9.5px,1.3dvh,11px)] font-bold tracking-wider text-[#9A6700] uppercase">
-                  <Crown className="h-3 w-3 shrink-0 fill-[#FFC83D] text-[#C28600]" />
-                  <span className="truncate">{members[0].role}</span>
-                </div>
+              <div className="min-w-0 flex-1 space-y-0.5">
+                {members[0].memberGroup === 'founder' && (
+                  <div className="flex items-center gap-1.5">
+                    <span className="inline-flex items-center gap-1 rounded-md border border-[#FFC83D]/70 bg-[#FFF8E1] px-1.5 py-0.5 text-[9.5px] font-bold uppercase tracking-wider text-[#9A6700]">
+                      <Crown className="h-2.5 w-2.5 shrink-0 fill-[#FFC83D] text-[#C28600]" />
+                      Founder
+                    </span>
+                  </div>
+                )}
                 <div className="truncate font-display text-[clamp(14px,2.1dvh,18px)] font-bold leading-snug text-[#102A66]">
                   {members[0].name}
+                </div>
+                <div className="truncate text-[clamp(10px,1.35dvh,12px)] font-semibold text-[#1454E8]">
+                  {members[0].role}
                 </div>
                 <div className="truncate text-[clamp(10.5px,1.45dvh,12.5px)] text-[#4A608A]">
                   {members[0].contribution}
@@ -486,7 +501,13 @@ export const WelcomePage: React.FC<WelcomePageProps> = ({ onComplete }) => {
                       member={member}
                       ringClass={isFounder ? 'ring-2 ring-[#FFC83D]' : 'ring-2 ring-[#EAF2FF]'}
                     />
-                    <div className="mt-[0.5dvh] w-full truncate font-heading text-[clamp(10.5px,1.5dvh,13.5px)] font-bold leading-tight text-[#102A66]">
+                    {isFounder && (
+                      <span className="mt-[0.4dvh] inline-flex items-center gap-0.5 rounded-md border border-[#FFC83D]/70 bg-[#FFF8E1] px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider text-[#9A6700]">
+                        <Crown className="h-2.5 w-2.5 shrink-0 fill-[#FFC83D] text-[#C28600]" />
+                        Founder
+                      </span>
+                    )}
+                    <div className="mt-[0.4dvh] w-full truncate font-heading text-[clamp(10.5px,1.5dvh,13.5px)] font-bold leading-tight text-[#102A66]">
                       {member.name}
                     </div>
                     <div className="mt-0.5 line-clamp-2 w-full text-[clamp(9.5px,1.25dvh,11.5px)] leading-tight text-[#4A608A]">
@@ -526,9 +547,9 @@ export const WelcomePage: React.FC<WelcomePageProps> = ({ onComplete }) => {
           )}
         </section>
 
-        {/* 5. PRIMARY ACTION (~12% height) */}
+        {/* 5. PRIMARY ACTION (~12% height on desktop) */}
         <div
-          className="cl-enter flex basis-[12%] min-h-[50px] w-full shrink-0 items-center justify-center"
+          className="cl-enter mt-1 flex min-h-[50px] w-full shrink-0 items-center justify-center lg:mt-0 lg:basis-[12%]"
           style={{ animationDelay: '240ms' }}
         >
           <button
@@ -551,19 +572,55 @@ export const WelcomePage: React.FC<WelcomePageProps> = ({ onComplete }) => {
           </button>
         </div>
 
-        {/* 6. FOOTER (~5% height) */}
+        {/* 6. FOOTER (Compact centered flex-wrap on mobile, single horizontal row on tablet/desktop) */}
         <footer
-          className="cl-enter flex basis-[5%] min-h-[24px] w-full shrink-0 items-center justify-center gap-1.5 text-center text-[clamp(10.5px,1.45dvh,12.5px)] font-medium text-[#5C739C]"
+          className="cl-enter mt-2 flex h-auto min-h-0 w-full shrink-0 flex-col items-center justify-center border-t border-[#DCE5F5]/90 pt-4 pb-3 text-center text-[12px] font-medium text-[#5C739C] md:flex-row md:items-center md:justify-between md:gap-4 md:pt-3 md:pb-2 md:text-left"
           style={{ animationDelay: '290ms' }}
         >
-          <span className="truncate">
-            Made with{' '}
+          <p className="m-0 inline-flex flex-wrap items-center justify-center gap-1.5 leading-snug text-[#5C739C] md:justify-start">
+            <span>Made with</span>
             <Heart
               aria-label="love"
-              className="mx-0.5 inline h-3.5 w-3.5 fill-[#E11D48] text-[#E11D48] align-[-2px]"
-            />{' '}
-            by the Campus Life Team
-          </span>
+              className="inline h-3.5 w-3.5 shrink-0 fill-[#E11D48] text-[#E11D48] drop-shadow-[0_1px_2px_rgba(225,29,72,0.3)]"
+            />
+            <span>by the Campus Life Team</span>
+          </p>
+
+          <nav
+            aria-label="Public site links"
+            className="mx-auto mt-[18px] mb-0 flex h-auto min-h-0 w-full max-w-[320px] flex-wrap items-center justify-center gap-x-[28px] gap-y-[12px] px-3 sm:max-w-none md:mx-0 md:mt-0 md:w-auto md:justify-end md:gap-x-1 md:gap-y-0 md:px-0"
+          >
+            <Link
+              to="/about"
+              className="m-0 inline-flex items-center justify-center whitespace-nowrap rounded-full px-[10px] py-[8px] text-xs leading-[1.2] font-semibold text-[#4A608A] transition duration-150 hover:bg-[#EAF2FF] hover:text-[#1454E8] active:scale-[0.97] active:bg-[#DCE8FF] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1454E8] focus-visible:ring-offset-1"
+            >
+              About
+            </Link>
+            <Link
+              to="/features"
+              className="m-0 inline-flex items-center justify-center whitespace-nowrap rounded-full px-[10px] py-[8px] text-xs leading-[1.2] font-semibold text-[#4A608A] transition duration-150 hover:bg-[#EAF2FF] hover:text-[#1454E8] active:scale-[0.97] active:bg-[#DCE8FF] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1454E8] focus-visible:ring-offset-1"
+            >
+              Features
+            </Link>
+            <Link
+              to="/founder"
+              className="m-0 inline-flex items-center justify-center whitespace-nowrap rounded-full px-[10px] py-[8px] text-xs leading-[1.2] font-semibold text-[#4A608A] transition duration-150 hover:bg-[#EAF2FF] hover:text-[#1454E8] active:scale-[0.97] active:bg-[#DCE8FF] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1454E8] focus-visible:ring-offset-1"
+            >
+              Founder
+            </Link>
+            <Link
+              to="/team"
+              className="m-0 inline-flex items-center justify-center whitespace-nowrap rounded-full px-[10px] py-[8px] text-xs leading-[1.2] font-semibold text-[#4A608A] transition duration-150 hover:bg-[#EAF2FF] hover:text-[#1454E8] active:scale-[0.97] active:bg-[#DCE8FF] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1454E8] focus-visible:ring-offset-1"
+            >
+              Team
+            </Link>
+            <Link
+              to="/contact"
+              className="m-0 inline-flex items-center justify-center whitespace-nowrap rounded-full px-[10px] py-[8px] text-xs leading-[1.2] font-semibold text-[#4A608A] transition duration-150 hover:bg-[#EAF2FF] hover:text-[#1454E8] active:scale-[0.97] active:bg-[#DCE8FF] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1454E8] focus-visible:ring-offset-1"
+            >
+              Contact
+            </Link>
+          </nav>
         </footer>
       </div>
 

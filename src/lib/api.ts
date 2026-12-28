@@ -27,14 +27,19 @@ export function setInMemorySessionToken(token: string | null) {
 
 export class ApiError extends Error {
   status: number;
-  constructor(message: string, status: number) {
+  code?: string;
+  constructor(message: string, status: number, code?: string) {
     super(message);
     this.status = status;
+    this.code = code;
   }
 }
 
 export async function buildAuthHeaders(existingHeaders?: HeadersInit): Promise<Headers> {
   const headers = new Headers(existingHeaders);
+  if (!headers.has('X-Requested-With')) {
+    headers.set('X-Requested-With', 'XMLHttpRequest');
+  }
 
   if (inMemorySessionToken) {
     headers.set('Authorization', `Bearer ${inMemorySessionToken}`);
@@ -101,7 +106,11 @@ export async function apiRequest<T>(
         data && typeof data === 'object' && 'error' in data && typeof (data as { error: unknown }).error === 'string'
           ? (data as { error: string }).error
           : `Request failed (${response.status})`;
-      throw new ApiError(msg, response.status);
+      const code =
+        data && typeof data === 'object' && 'code' in data && typeof (data as { code: unknown }).code === 'string'
+          ? (data as { code: string }).code
+          : undefined;
+      throw new ApiError(msg, response.status, code);
     }
 
     return data as T;

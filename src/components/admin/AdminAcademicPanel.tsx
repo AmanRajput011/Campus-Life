@@ -2,11 +2,16 @@ import React, { useMemo, useState } from 'react';
 import { BookOpen, Edit3, Loader2, Plus, Save, Search, Trash2, X } from 'lucide-react';
 import { apiRequest } from '../../lib/api.ts';
 import {
+  FIRST_YEAR_RESOURCE_GROUP_OPTIONS,
+  formatSemesterOptionLabel,
   formatUnitLabel,
   getCleanUnitTitle,
+  getFirstYearGroupLabel,
+  isFirstYearContext,
   resolveSubjectCategory,
   SUBJECT_CATEGORY_LABELS,
   type AcademicTree,
+  type StudentFirstYearGroup,
   type SubjectCategory,
   type SubjectItem,
 } from '../../lib/types.ts';
@@ -78,12 +83,18 @@ export const AdminAcademicPanel: React.FC<AdminAcademicPanelProps> = ({
   const [yearCourseFilter, setYearCourseFilter] = useState<number>(academicTree?.courses[0]?.id || 0);
   const [newYearForm, setNewYearForm] = useState({ yearNumber: 1, label: '' });
   const [editingYearId, setEditingYearId] = useState<number | null>(null);
-  const [newSemForm, setNewSemForm] = useState({ academicYearId: 0, semesterNumber: 1, label: '' });
+  const [newSemForm, setNewSemForm] = useState({
+    academicYearId: 0,
+    semesterNumber: 1,
+    label: '',
+    assignedGroup: '' as '' | StudentFirstYearGroup,
+  });
   const [editingSemId, setEditingSemId] = useState<number | null>(null);
 
   // Subject form
   const [editingSubjectId, setEditingSubjectId] = useState<number | null>(null);
   const [subjectCategoryFilter, setSubjectCategoryFilter] = useState<'all' | SubjectCategory>('all');
+  const [subjectGroupFilter, setSubjectGroupFilter] = useState<'all' | StudentFirstYearGroup>('all');
   const [subjForm, setSubjForm] = useState({
     universityId: academicTree?.universities[0]?.id || 0,
     courseId: academicTree?.courses[0]?.id || 0,
@@ -95,6 +106,7 @@ export const AdminAcademicPanel: React.FC<AdminAcademicPanelProps> = ({
     subjectCategory: 'branch' as SubjectCategory,
     electiveAllBranches: false,
     isSharedFirstYear: false,
+    firstYearGroup: 'group_a' as StudentFirstYearGroup,
     branchIds: [] as number[],
     defaultUnitCount: 5,
   });
@@ -177,11 +189,29 @@ export const AdminAcademicPanel: React.FC<AdminAcademicPanelProps> = ({
       ),
     [academicTree, subjForm.courseId, subjForm.academicYearId],
   );
+  const selectedSubjSemester = useMemo(
+    () => (academicTree?.semesters || []).find((s) => s.id === subjForm.semesterId) || null,
+    [academicTree, subjForm.semesterId],
+  );
+  const selectedSubjYear = useMemo(() => {
+    const yrId = selectedSubjSemester?.academicYearId || subjForm.academicYearId;
+    return (academicTree?.academicYears || []).find((y) => y.id === yrId) || null;
+  }, [academicTree, selectedSubjSemester, subjForm.academicYearId]);
+  const isSubjFormFirstYear = isFirstYearContext({
+    yearNumber: selectedSubjYear?.yearNumber ?? null,
+    yearLabel: selectedSubjYear?.label ?? null,
+    semesterNumber: selectedSubjSemester?.semesterNumber ?? null,
+  });
+
   const filteredSubjects = useMemo(
     () =>
       subjects.filter((s) => {
         const cat = resolveSubjectCategory(s);
         if (subjectCategoryFilter !== 'all' && cat !== subjectCategoryFilter) return false;
+        if (subjectGroupFilter !== 'all') {
+          if (s.yearNumber !== 1) return false;
+          if (s.firstYearGroup !== subjectGroupFilter) return false;
+        }
         if (!q) return true;
         return (
           s.name.toLowerCase().includes(q) ||
@@ -190,7 +220,7 @@ export const AdminAcademicPanel: React.FC<AdminAcademicPanelProps> = ({
           SUBJECT_CATEGORY_LABELS[cat].toLowerCase().includes(q)
         );
       }),
-    [subjects, q, subjectCategoryFilter],
+    [subjects, q, subjectCategoryFilter, subjectGroupFilter],
   );
 
   const managedUnitsSubject = useMemo(
@@ -408,6 +438,7 @@ export const AdminAcademicPanel: React.FC<AdminAcademicPanelProps> = ({
             academicYearId,
             semesterNumber: newSemForm.semesterNumber,
             label: newSemForm.label,
+            assignedGroup: newSemForm.assignedGroup || null,
           }),
         });
         showToast('Semester updated.');
@@ -419,12 +450,13 @@ export const AdminAcademicPanel: React.FC<AdminAcademicPanelProps> = ({
             academicYearId,
             semesterNumber: newSemForm.semesterNumber,
             label: newSemForm.label,
+            assignedGroup: newSemForm.assignedGroup || null,
           }),
         });
         showToast('Semester added.');
       }
       setEditingSemId(null);
-      setNewSemForm({ academicYearId, semesterNumber: 1, label: '' });
+      setNewSemForm({ academicYearId, semesterNumber: 1, label: '', assignedGroup: '' });
       await refreshAll();
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to save semester.', 'error');
@@ -468,6 +500,7 @@ export const AdminAcademicPanel: React.FC<AdminAcademicPanelProps> = ({
         subjectCategory: subjForm.subjectCategory,
         electiveAllBranches: isElectiveAll,
         isSharedFirstYear: isCommon,
+        firstYearGroup: isSubjFormFirstYear ? subjForm.firstYearGroup : 'common',
         branchIds: effectiveBranchIds,
       };
       if (editingSubjectId) {
@@ -495,6 +528,7 @@ export const AdminAcademicPanel: React.FC<AdminAcademicPanelProps> = ({
         electiveAllBranches: false,
         branchIds: [],
         isSharedFirstYear: false,
+        firstYearGroup: 'group_a',
       }));
       await refreshAll();
     } catch (err) {
@@ -1306,6 +1340,24 @@ export const AdminAcademicPanel: React.FC<AdminAcademicPanelProps> = ({
                     placeholder="e.g. Semester 1"
                     className="h-9 w-full min-w-0 rounded-lg border border-slate-200 px-3 text-xs sm:w-auto sm:flex-1 sm:min-w-[120px]"
                   />
+                  <select
+                    aria-label="Assigned student group"
+                    value={newSemForm.assignedGroup}
+                    onChange={(e) =>
+                      setNewSemForm((p) => ({
+                        ...p,
+                        assignedGroup: e.target.value as '' | StudentFirstYearGroup,
+                      }))
+                    }
+                    className="h-9 rounded-lg border border-slate-200 bg-white px-2.5 text-xs text-[#102A66]"
+                  >
+                    <option value="">No Group</option>
+                    {FIRST_YEAR_RESOURCE_GROUP_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
                   <button
                     disabled={busy}
                     type="submit"
@@ -1318,7 +1370,12 @@ export const AdminAcademicPanel: React.FC<AdminAcademicPanelProps> = ({
                       type="button"
                       onClick={() => {
                         setEditingSemId(null);
-                        setNewSemForm({ academicYearId: 0, semesterNumber: 1, label: '' });
+                        setNewSemForm({
+                          academicYearId: 0,
+                          semesterNumber: 1,
+                          label: '',
+                          assignedGroup: '',
+                        });
                       }}
                       className="text-xs text-slate-500 cursor-pointer"
                     >
@@ -1333,11 +1390,19 @@ export const AdminAcademicPanel: React.FC<AdminAcademicPanelProps> = ({
                 ) : (
                   semsForSelectedCourse.map((s) => {
                     const yr = yearsForSelectedCourse.find((y) => y.id === s.academicYearId);
+                    const groupLabel = getFirstYearGroupLabel(s.assignedGroup);
                     return (
                       <div key={s.id} className="flex flex-wrap items-center justify-between gap-2 py-2.5">
-                        <div>
-                          <span className="font-semibold text-[#102A66]">{s.label}</span>
-                          {yr && <span className="ml-2 text-slate-500">· {yr.label}</span>}
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-semibold text-[#102A66]">
+                            {formatSemesterOptionLabel(s)}
+                          </span>
+                          {yr && <span className="text-slate-500">· {yr.label}</span>}
+                          {groupLabel && (
+                            <span className="inline-flex items-center rounded-md bg-[#EAF2FF] px-2 py-0.5 text-[10px] font-bold text-[#1454E8]">
+                              {groupLabel}
+                            </span>
+                          )}
                         </div>
                         {canManageStructure && (
                           <div className="flex items-center gap-2">
@@ -1349,6 +1414,10 @@ export const AdminAcademicPanel: React.FC<AdminAcademicPanelProps> = ({
                                   academicYearId: s.academicYearId,
                                   semesterNumber: s.semesterNumber,
                                   label: s.label,
+                                  assignedGroup:
+                                    s.assignedGroup === 'group_a' || s.assignedGroup === 'group_b'
+                                      ? s.assignedGroup
+                                      : '',
                                 });
                               }}
                               className="font-semibold text-[#1454E8] hover:underline cursor-pointer"
@@ -1400,6 +1469,7 @@ export const AdminAcademicPanel: React.FC<AdminAcademicPanelProps> = ({
                       electiveAllBranches: false,
                       branchIds: [],
                       isSharedFirstYear: false,
+                      firstYearGroup: 'group_a',
                     }));
                   }}
                   className="inline-flex items-center gap-1 text-xs font-semibold text-slate-600 cursor-pointer"
@@ -1474,6 +1544,7 @@ export const AdminAcademicPanel: React.FC<AdminAcademicPanelProps> = ({
                     courseId: 0,
                     academicYearId: 0,
                     semesterId: 0,
+                    firstYearGroup: 'group_a',
                     branchIds: [],
                   }))
                 }
@@ -1493,6 +1564,7 @@ export const AdminAcademicPanel: React.FC<AdminAcademicPanelProps> = ({
                     courseId: Number(e.target.value),
                     academicYearId: 0,
                     semesterId: 0,
+                    firstYearGroup: 'group_a',
                     branchIds: [],
                   }))
                 }
@@ -1505,13 +1577,16 @@ export const AdminAcademicPanel: React.FC<AdminAcademicPanelProps> = ({
               </select>
               <select
                 value={subjForm.academicYearId}
-                onChange={(e) =>
+                onChange={(e) => {
+                  const nextYrId = Number(e.target.value);
+                  const nextYr = subjYears.find((y) => y.id === nextYrId);
                   setSubjForm((p) => ({
                     ...p,
-                    academicYearId: Number(e.target.value),
+                    academicYearId: nextYrId,
                     semesterId: 0,
-                  }))
-                }
+                    ...(nextYr?.yearNumber === 1 ? { firstYearGroup: p.firstYearGroup } : { firstYearGroup: 'group_a' as StudentFirstYearGroup }),
+                  }));
+                }}
                 className="h-9 rounded-lg border border-slate-200 bg-white px-3 text-xs"
               >
                 <option value={0}>All Academic Years</option>
@@ -1525,17 +1600,28 @@ export const AdminAcademicPanel: React.FC<AdminAcademicPanelProps> = ({
                 onChange={(e) => {
                   const nextSemId = Number(e.target.value);
                   const semRow = (academicTree?.semesters || []).find((s) => s.id === nextSemId);
+                  const yrRow = semRow
+                    ? (academicTree?.academicYears || []).find((y) => y.id === semRow.academicYearId)
+                    : null;
                   setSubjForm((p) => ({
                     ...p,
                     semesterId: nextSemId,
                     academicYearId: semRow?.academicYearId || p.academicYearId,
+                    firstYearGroup:
+                      semRow?.assignedGroup === 'group_a' || semRow?.assignedGroup === 'group_b'
+                        ? semRow.assignedGroup
+                        : yrRow?.yearNumber === 1
+                          ? p.firstYearGroup
+                          : ('group_a' as StudentFirstYearGroup),
                   }));
                 }}
                 className="h-9 rounded-lg border border-slate-200 bg-white px-3 text-xs"
               >
                 <option value={0}>Select Semester *</option>
                 {subjSemesters.map((s) => (
-                  <option key={s.id} value={s.id}>{s.label}</option>
+                  <option key={s.id} value={s.id}>
+                    {formatSemesterOptionLabel(s)}
+                  </option>
                 ))}
               </select>
               <input
@@ -1557,6 +1643,40 @@ export const AdminAcademicPanel: React.FC<AdminAcademicPanelProps> = ({
             {subjForm.subjectCategory === 'common' && (
               <div className="rounded-lg border border-blue-100 bg-[#F4F8FF] px-3 py-2 text-xs text-[#17366F]">
                 This subject will be automatically accessible as a single shared entry to all branches in the selected course and semester.
+              </div>
+            )}
+
+            {isSubjFormFirstYear && (
+              <div className="rounded-xl border border-[#1454E8]/25 bg-[#EAF2FF]/45 p-3 space-y-1.5">
+                <label
+                  htmlFor="admin-subj-first-year-group"
+                  className="block text-xs font-bold text-[#102A66]"
+                >
+                  1st-Year Student Group
+                </label>
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    id="admin-subj-first-year-group"
+                    required
+                    value={subjForm.firstYearGroup}
+                    onChange={(e) =>
+                      setSubjForm((p) => ({
+                        ...p,
+                        firstYearGroup: e.target.value as StudentFirstYearGroup,
+                      }))
+                    }
+                    className="h-9 rounded-lg border border-[#1454E8]/35 bg-white px-3 text-xs font-semibold text-[#102A66]"
+                  >
+                    {FIRST_YEAR_RESOURCE_GROUP_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                  <span className="text-[11px] text-[#4A608A]">
+                    Applies strictly to 1st-year students. Assign each 1st-year subject exclusively to Group A or Group B.
+                  </span>
+                </div>
               </div>
             )}
 
@@ -1659,6 +1779,20 @@ export const AdminAcademicPanel: React.FC<AdminAcademicPanelProps> = ({
                 </button>
               );
             })}
+
+            <select
+              aria-label="Filter 1st-year subjects by group"
+              value={subjectGroupFilter}
+              onChange={(e) => setSubjectGroupFilter(e.target.value as 'all' | StudentFirstYearGroup)}
+              className="h-8 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-semibold text-[#102A66] sm:ml-auto"
+            >
+              <option value="all">All 1st-Year Groups</option>
+              {FIRST_YEAR_RESOURCE_GROUP_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  1st-Year: {opt.label}
+                </option>
+              ))}
+            </select>
           </div>
 
           <div className="space-y-2.5 md:hidden">
@@ -1687,6 +1821,7 @@ export const AdminAcademicPanel: React.FC<AdminAcademicPanelProps> = ({
                       <div className="mt-0.5 text-slate-600 break-words">
                         {[
                           SUBJECT_CATEGORY_LABELS[cat],
+                          s.yearNumber === 1 ? getFirstYearGroupLabel(s.firstYearGroup) : null,
                           getUnivName(s.universityId),
                           s.courseShortName,
                           s.yearLabel,
@@ -1720,6 +1855,7 @@ export const AdminAcademicPanel: React.FC<AdminAcademicPanelProps> = ({
                             subjectCategory: cat,
                             electiveAllBranches: Boolean(s.electiveAllBranches),
                             isSharedFirstYear: cat === 'common',
+                            firstYearGroup: s.firstYearGroup === 'group_b' ? 'group_b' : 'group_a',
                             branchIds: s.branchIds || [],
                             defaultUnitCount: 5,
                           });
@@ -1788,7 +1924,13 @@ export const AdminAcademicPanel: React.FC<AdminAcademicPanelProps> = ({
                           {SUBJECT_CATEGORY_LABELS[cat]}
                         </td>
                         <td className="px-4 py-2.5 text-slate-600">
-                          {[getUnivName(s.universityId), s.courseShortName, s.yearLabel, s.semesterLabel]
+                          {[
+                            getUnivName(s.universityId),
+                            s.courseShortName,
+                            s.yearLabel,
+                            s.semesterLabel,
+                            s.yearNumber === 1 ? getFirstYearGroupLabel(s.firstYearGroup) : null,
+                          ]
                             .filter(Boolean)
                             .join(' · ')}
                         </td>
@@ -1821,6 +1963,7 @@ export const AdminAcademicPanel: React.FC<AdminAcademicPanelProps> = ({
                                   subjectCategory: cat,
                                   electiveAllBranches: Boolean(s.electiveAllBranches),
                                   isSharedFirstYear: cat === 'common',
+                                  firstYearGroup: s.firstYearGroup === 'group_b' ? 'group_b' : 'group_a',
                                   branchIds: s.branchIds || [],
                                   defaultUnitCount: 5,
                                 });

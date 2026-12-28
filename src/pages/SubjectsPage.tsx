@@ -17,8 +17,10 @@ import { apiRequest } from '../lib/api.ts';
 import {
   formatAcademicProfileLine,
   getCleanUnitTitle,
+  getFirstYearGroupLabel,
   getProfileScopeKey,
   hasCompleteAcademicProfile,
+  isFirstYearContext,
   resolveSubjectCategory,
   type SubjectItem,
 } from '../lib/types.ts';
@@ -140,6 +142,14 @@ export const SubjectsPage: React.FC = () => {
                       <span className="font-mono font-bold text-[#1955DC]">{subject.code}</span>
                       <span className="text-[#8DA2C6]" aria-hidden="true">·</span>
                       <span className="text-[#4A608A]">{categoryLabel}</span>
+                      {subject.yearNumber === 1 && getFirstYearGroupLabel(subject.firstYearGroup) && (
+                        <>
+                          <span className="text-[#8DA2C6]" aria-hidden="true">·</span>
+                          <span className="text-[#1955DC]">
+                            {getFirstYearGroupLabel(subject.firstYearGroup)}
+                          </span>
+                        </>
+                      )}
                       {subject.semesterLabel && (
                         <>
                           <span className="text-[#8DA2C6]" aria-hidden="true">·</span>

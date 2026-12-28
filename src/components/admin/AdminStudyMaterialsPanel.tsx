@@ -14,10 +14,14 @@ import {
 import { apiRequest, apiUploadFiles } from '../../lib/api.ts';
 import {
   filterActiveExamTypes,
+  FIRST_YEAR_RESOURCE_GROUP_OPTIONS,
   formatUnitLabel,
   getCleanUnitTitle,
+  getFirstYearGroupLabel,
+  isFirstYearContext,
   MATERIAL_TYPE_LABELS,
   type AcademicTree,
+  type StudentFirstYearGroup,
   type StudyMaterialItem,
   type SubjectItem,
 } from '../../lib/types.ts';
@@ -28,6 +32,9 @@ interface AdminStudyMaterialsPanelProps {
   academicTree: AcademicTree | null;
   subjects: SubjectItem[];
   materials: StudyMaterialItem[];
+  canCreate?: boolean;
+  canEdit?: boolean;
+  canDelete?: boolean;
   onRefresh: () => Promise<void>;
   showToast: (message: string, tone?: 'success' | 'error' | 'info') => void;
 }
@@ -42,6 +49,9 @@ export const AdminStudyMaterialsPanel: React.FC<AdminStudyMaterialsPanelProps> =
   academicTree,
   subjects,
   materials,
+  canCreate = true,
+  canEdit = true,
+  canDelete = true,
   onRefresh,
   showToast,
 }) => {
@@ -57,6 +67,7 @@ export const AdminStudyMaterialsPanel: React.FC<AdminStudyMaterialsPanelProps> =
   const [academicYearId, setAcademicYearId] = useState<number>(0);
   const [semesterId, setSemesterId] = useState<number>(0);
   const [subjectId, setSubjectId] = useState<number>(0);
+  const [firstYearGroup, setFirstYearGroup] = useState<StudentFirstYearGroup>('group_a');
   const [unitId, setUnitId] = useState<number>(0);
   const [examinationTypeId, setExaminationTypeId] = useState<number>(0);
   const [title, setTitle] = useState('');
@@ -120,6 +131,19 @@ export const AdminStudyMaterialsPanel: React.FC<AdminStudyMaterialsPanelProps> =
     () => subjects.find((s) => s.id === subjectId) || null,
     [subjects, subjectId],
   );
+  const selectedYear = useMemo(
+    () => yearsForCourse.find((y) => y.id === academicYearId) || null,
+    [yearsForCourse, academicYearId],
+  );
+  const selectedSemester = useMemo(
+    () => (academicTree?.semesters || []).find((s) => s.id === semesterId) || null,
+    [academicTree, semesterId],
+  );
+  const isFirstYearSelection = isFirstYearContext({
+    yearNumber: selectedSubject?.yearNumber ?? selectedYear?.yearNumber ?? null,
+    yearLabel: selectedSubject?.yearLabel ?? selectedYear?.label ?? null,
+    semesterNumber: selectedSemester?.semesterNumber ?? null,
+  });
   const unitsForSubject = useMemo(
     () => (selectedSubject?.units || []).slice().sort((a, b) => a.unitNumber - b.unitNumber),
     [selectedSubject],
@@ -176,6 +200,7 @@ export const AdminStudyMaterialsPanel: React.FC<AdminStudyMaterialsPanelProps> =
     setExistingFileName('');
     setSelectedFiles([]);
     setUnitId(0);
+    setFirstYearGroup('group_a');
     setExaminationTypeId(0);
     setPublicationStatus('published');
   };
@@ -192,6 +217,7 @@ export const AdminStudyMaterialsPanel: React.FC<AdminStudyMaterialsPanelProps> =
     setAcademicYearId(m.academicYearId || 0);
     setSemesterId(m.semesterId || 0);
     setSubjectId(m.subjectId || 0);
+    setFirstYearGroup(m.firstYearGroup === 'group_b' ? 'group_b' : 'group_a');
     setUnitId(m.unitId || 0);
     setExaminationTypeId(m.examinationTypeId || 0);
     setTitle(m.title);
@@ -230,6 +256,7 @@ export const AdminStudyMaterialsPanel: React.FC<AdminStudyMaterialsPanelProps> =
         academicYearId: academicYearId || null,
         semesterId,
         subjectId: selectedSubject.id,
+        firstYearGroup: isFirstYearSelection ? firstYearGroup : 'common',
         unitId: materialType === 'unit_notes' ? unitId || null : unitId || null,
         examinationTypeId: examinationTypeId || null,
         publicationStatus,
@@ -316,8 +343,11 @@ export const AdminStudyMaterialsPanel: React.FC<AdminStudyMaterialsPanelProps> =
     }
   };
 
+  const showForm = canCreate || (editingId !== null && canEdit);
+
   return (
     <div className="space-y-5">
+      {showForm && (
       <form onSubmit={handleSubmit} className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
@@ -375,6 +405,7 @@ export const AdminStudyMaterialsPanel: React.FC<AdminStudyMaterialsPanelProps> =
               setAcademicYearId(0);
               setSemesterId(0);
               setSubjectId(0);
+              setFirstYearGroup('group_a');
               setUnitId(0);
               setExaminationTypeId(0);
             }}
@@ -395,6 +426,7 @@ export const AdminStudyMaterialsPanel: React.FC<AdminStudyMaterialsPanelProps> =
               setAcademicYearId(0);
               setSemesterId(0);
               setSubjectId(0);
+              setFirstYearGroup('group_a');
               setUnitId(0);
             }}
             className="h-9 rounded-lg border border-slate-200 bg-white px-3 text-xs"
@@ -425,9 +457,12 @@ export const AdminStudyMaterialsPanel: React.FC<AdminStudyMaterialsPanelProps> =
           <select
             value={academicYearId}
             onChange={(e) => {
-              setAcademicYearId(Number(e.target.value));
+              const nextYrId = Number(e.target.value);
+              const nextYr = yearsForCourse.find((y) => y.id === nextYrId);
+              setAcademicYearId(nextYrId);
               setSemesterId(0);
               setSubjectId(0);
+              if (nextYr?.yearNumber !== 1) setFirstYearGroup('group_a');
               setUnitId(0);
             }}
             className="h-9 rounded-lg border border-slate-200 bg-white px-3 text-xs"
@@ -466,6 +501,7 @@ export const AdminStudyMaterialsPanel: React.FC<AdminStudyMaterialsPanelProps> =
                 setUniversityId(found.universityId);
                 setCourseId(found.courseId);
                 setSemesterId(found.semesterId);
+                setFirstYearGroup(found.firstYearGroup === 'group_b' ? 'group_b' : 'group_a');
                 const sem = academicTree?.semesters.find((s) => s.id === found.semesterId);
                 if (sem) setAcademicYearId(sem.academicYearId);
               }
@@ -506,6 +542,21 @@ export const AdminStudyMaterialsPanel: React.FC<AdminStudyMaterialsPanelProps> =
               <option key={et.id} value={et.id}>{et.name}</option>
             ))}
           </select>
+
+          {isFirstYearSelection && (
+            <select
+              aria-label="1st-Year Student Group"
+              value={firstYearGroup}
+              onChange={(e) => setFirstYearGroup(e.target.value as StudentFirstYearGroup)}
+              className="h-9 rounded-lg border border-[#1454E8]/35 bg-[#EAF2FF]/50 px-3 text-xs font-semibold text-[#102A66]"
+            >
+              {FIRST_YEAR_RESOURCE_GROUP_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  1st-Year: {opt.label}
+                </option>
+              ))}
+            </select>
+          )}
         </div>
 
         <input
@@ -555,6 +606,7 @@ export const AdminStudyMaterialsPanel: React.FC<AdminStudyMaterialsPanelProps> =
           </button>
         </div>
       </form>
+      )}
 
       {/* Searchable Table */}
       <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
@@ -631,6 +683,7 @@ export const AdminStudyMaterialsPanel: React.FC<AdminStudyMaterialsPanelProps> =
                       item.courseShortName,
                       item.branchShortName || 'Common',
                       item.semesterLabel,
+                      item.yearNumber === 1 ? getFirstYearGroupLabel(item.firstYearGroup) : null,
                       item.subjectCode || item.subjectName,
                     ]
                       .filter(Boolean)
@@ -644,28 +697,34 @@ export const AdminStudyMaterialsPanel: React.FC<AdminStudyMaterialsPanelProps> =
                     >
                       <Eye className="h-3.5 w-3.5" /> Preview
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => togglePublish(item)}
-                      className="inline-flex h-8 items-center gap-1 rounded-md border border-slate-200 px-2.5 font-semibold text-slate-700 cursor-pointer"
-                    >
-                      {isPublished ? <EyeOff className="h-3.5 w-3.5" /> : <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />}
-                      {isPublished ? 'Unpublish' : 'Publish'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => startEdit(item)}
-                      className="inline-flex h-8 items-center gap-1 rounded-md border border-[#1454E8]/25 bg-[#EAF2FF]/60 px-2.5 font-semibold text-[#1454E8] cursor-pointer"
-                    >
-                      <Edit3 className="h-3.5 w-3.5" /> Edit
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setDeleteTarget(item)}
-                      className="inline-flex h-8 items-center gap-1 rounded-md border border-red-200 px-2.5 font-semibold text-red-600 cursor-pointer"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" /> Delete
-                    </button>
+                    {canEdit && (
+                      <button
+                        type="button"
+                        onClick={() => togglePublish(item)}
+                        className="inline-flex h-8 items-center gap-1 rounded-md border border-slate-200 px-2.5 font-semibold text-slate-700 cursor-pointer"
+                      >
+                        {isPublished ? <EyeOff className="h-3.5 w-3.5" /> : <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />}
+                        {isPublished ? 'Unpublish' : 'Publish'}
+                      </button>
+                    )}
+                    {canEdit && (
+                      <button
+                        type="button"
+                        onClick={() => startEdit(item)}
+                        className="inline-flex h-8 items-center gap-1 rounded-md border border-[#1454E8]/25 bg-[#EAF2FF]/60 px-2.5 font-semibold text-[#1454E8] cursor-pointer"
+                      >
+                        <Edit3 className="h-3.5 w-3.5" /> Edit
+                      </button>
+                    )}
+                    {canDelete && (
+                      <button
+                        type="button"
+                        onClick={() => setDeleteTarget(item)}
+                        className="inline-flex h-8 items-center gap-1 rounded-md border border-red-200 px-2.5 font-semibold text-red-600 cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" /> Delete
+                      </button>
+                    )}
                   </div>
                 </div>
               );
@@ -717,6 +776,7 @@ export const AdminStudyMaterialsPanel: React.FC<AdminStudyMaterialsPanelProps> =
                           item.courseShortName,
                           item.branchShortName || 'Common',
                           item.semesterLabel,
+                          item.yearNumber === 1 ? getFirstYearGroupLabel(item.firstYearGroup) : null,
                           item.subjectCode || item.subjectName,
                         ]
                           .filter(Boolean)
@@ -740,35 +800,41 @@ export const AdminStudyMaterialsPanel: React.FC<AdminStudyMaterialsPanelProps> =
                           >
                             <Eye className="h-3.5 w-3.5" /> Preview
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => togglePublish(item)}
-                            className="inline-flex items-center gap-1 rounded-md px-2 py-1 font-semibold text-slate-700 hover:bg-slate-100 cursor-pointer"
-                          >
-                            {isPublished ? (
-                              <>
-                                <EyeOff className="h-3.5 w-3.5" /> Unpublish
-                              </>
-                            ) : (
-                              <>
-                                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" /> Publish
-                              </>
-                            )}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => startEdit(item)}
-                            className="inline-flex items-center gap-1 rounded-md px-2 py-1 font-semibold text-[#1454E8] hover:bg-[#EAF2FF] cursor-pointer"
-                          >
-                            <Edit3 className="h-3.5 w-3.5" /> Edit
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setDeleteTarget(item)}
-                            className="inline-flex items-center gap-1 rounded-md px-2 py-1 font-semibold text-red-600 hover:bg-red-50 cursor-pointer"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" /> Delete
-                          </button>
+                          {canEdit && (
+                            <button
+                              type="button"
+                              onClick={() => togglePublish(item)}
+                              className="inline-flex items-center gap-1 rounded-md px-2 py-1 font-semibold text-slate-700 hover:bg-slate-100 cursor-pointer"
+                            >
+                              {isPublished ? (
+                                <>
+                                  <EyeOff className="h-3.5 w-3.5" /> Unpublish
+                                </>
+                              ) : (
+                                <>
+                                  <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" /> Publish
+                                </>
+                              )}
+                            </button>
+                          )}
+                          {canEdit && (
+                            <button
+                              type="button"
+                              onClick={() => startEdit(item)}
+                              className="inline-flex items-center gap-1 rounded-md px-2 py-1 font-semibold text-[#1454E8] hover:bg-[#EAF2FF] cursor-pointer"
+                            >
+                              <Edit3 className="h-3.5 w-3.5" /> Edit
+                            </button>
+                          )}
+                          {canDelete && (
+                            <button
+                              type="button"
+                              onClick={() => setDeleteTarget(item)}
+                              className="inline-flex items-center gap-1 rounded-md px-2 py-1 font-semibold text-red-600 hover:bg-red-50 cursor-pointer"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" /> Delete
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>

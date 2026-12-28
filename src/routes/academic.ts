@@ -15,6 +15,7 @@ import {
   importantQuestions,
   notifications,
   previousYearPapers,
+  profiles,
   questionAnswers,
   recentlyViewed,
   savedMaterials,
@@ -28,6 +29,14 @@ import {
   units,
   universities,
 } from '../db/schema.ts';
+import {
+  ALL_ADMIN_ROLES,
+  FOUNDER_TITLE,
+  getAdminLevel,
+  getRoleDisplayLabel,
+  isFounderAccount,
+  normalizeRole,
+} from '../lib/rbac.ts';
 import { requireAuth, type AuthRequest, type ProfileRow } from '../middleware/auth.ts';
 import {
   APPROVED_EXAM_TYPE_CODES,
@@ -44,6 +53,169 @@ const router = Router();
 
 function hasCompleteAcademicProfile(profile: ProfileRow): boolean {
   return Boolean(profile.universityId && profile.courseId && profile.semesterId);
+}
+
+function getStudentFirstYearGroup(profile: ProfileRow): 'group_a' | 'group_b' | null {
+  return profile.firstYearGroup === 'group_a' || profile.firstYearGroup === 'group_b'
+    ? profile.firstYearGroup
+    : null;
+}
+
+/**
+ * Applies group filtering using the database-configured semesters.assigned_group.
+ * - When targetSemesterId is provided: resolves group from that semester's assigned_group
+ *   (falling back to studentGroup only if the semester has no assigned_group).
+ *   If neither is set, items pass through without locking students out.
+ * - When targetSemesterId is null (all-course browse): each item matches its own semester's
+ *   configured assigned_group when present.
+ */
+function firstYearSubjectGroupSql(
+  subjectIdCol: typeof subjects.id,
+  studentGroup: 'group_a' | 'group_b' | null,
+  targetSemesterId?: number | null,
+): SQL {
+  const fallbackGroupSql = studentGroup ? sql`${studentGroup}::text` : sql`NULL::text`;
+  if (targetSemesterId) {
+    const resolvedTargetGroup = sql`COALESCE(
+      (SELECT sem_target.assigned_group FROM semesters sem_target WHERE sem_target.id = ${targetSemesterId}),
+      ${fallbackGroupSql}
+    )`;
+    return sql`(
+      ${resolvedTargetGroup} IS NULL
+      OR EXISTS (
+        SELECT 1 FROM subjects subj_fy
+        WHERE subj_fy.id = ${subjectIdCol}
+          AND subj_fy.first_year_group = ${resolvedTargetGroup}
+      )
+      OR (
+        NOT EXISTS (
+          SELECT 1
+          FROM subjects subj_fy_y
+          JOIN semesters sem_fy_y ON sem_fy_y.id = subj_fy_y.semester_id
+          JOIN academic_years ay_fy_y ON ay_fy_y.id = sem_fy_y.academic_year_id
+          WHERE subj_fy_y.id = ${subjectIdCol}
+            AND (sem_fy_y.assigned_group IS NOT NULL OR ay_fy_y.year_number = 1)
+        )
+      )
+    )`;
+  }
+
+  return sql`EXISTS (
+    SELECT 1
+    FROM subjects subj_fy
+    JOIN semesters sem_fy ON sem_fy.id = subj_fy.semester_id
+    JOIN academic_years ay_fy ON ay_fy.id = sem_fy.academic_year_id
+    WHERE subj_fy.id = ${subjectIdCol}
+      AND (
+        (sem_fy.assigned_group IS NOT NULL AND subj_fy.first_year_group = sem_fy.assigned_group)
+        OR (
+          sem_fy.assigned_group IS NULL
+          AND (
+            ay_fy.year_number <> 1
+            OR ${fallbackGroupSql} IS NULL
+            OR subj_fy.first_year_group = ${fallbackGroupSql}
+          )
+        )
+      )
+  )`;
+}
+
+/**
+ * Applies database-driven semester-group filtering to study_materials, important_questions,
+ * and previous_year_papers. Checks BOTH the record's own first_year_group and (if linked)
+ * its parent subject's first_year_group against semesters.assigned_group.
+ */
+function firstYearContentGroupSql(
+  table: typeof studyMaterials | typeof importantQuestions | typeof previousYearPapers,
+  studentGroup: 'group_a' | 'group_b' | null,
+  targetSemesterId?: number | null,
+): SQL {
+  const fallbackGroupSql = studentGroup ? sql`${studentGroup}::text` : sql`NULL::text`;
+  const isGroupedOrYearOne =
+    table === studyMaterials
+      ? sql`(
+          EXISTS (
+            SELECT 1 FROM academic_years ay_fy
+            WHERE ay_fy.id = ${studyMaterials.academicYearId}
+              AND ay_fy.year_number = 1
+          )
+          OR EXISTS (
+            SELECT 1
+            FROM semesters sem_fy
+            JOIN academic_years ay_fy ON ay_fy.id = sem_fy.academic_year_id
+            WHERE sem_fy.id = ${studyMaterials.semesterId}
+              AND (sem_fy.assigned_group IS NOT NULL OR ay_fy.year_number = 1)
+          )
+        )`
+      : sql`EXISTS (
+          SELECT 1
+          FROM semesters sem_fy
+          JOIN academic_years ay_fy ON ay_fy.id = sem_fy.academic_year_id
+          WHERE sem_fy.id = ${table.semesterId}
+            AND (sem_fy.assigned_group IS NOT NULL OR ay_fy.year_number = 1)
+        )`;
+
+  if (targetSemesterId) {
+    const resolvedTargetGroup = sql`COALESCE(
+      (SELECT sem_target.assigned_group FROM semesters sem_target WHERE sem_target.id = ${targetSemesterId}),
+      ${fallbackGroupSql}
+    )`;
+    return sql`(
+      ${resolvedTargetGroup} IS NULL
+      OR NOT (${isGroupedOrYearOne})
+      OR (
+        ${table.firstYearGroup} = ${resolvedTargetGroup}
+        AND (
+          ${table.subjectId} IS NULL
+          OR EXISTS (
+            SELECT 1 FROM subjects subj_fy
+            WHERE subj_fy.id = ${table.subjectId}
+              AND subj_fy.first_year_group = ${resolvedTargetGroup}
+          )
+        )
+      )
+    )`;
+  }
+
+  return sql`(
+    NOT (${isGroupedOrYearOne})
+    OR EXISTS (
+      SELECT 1
+      FROM semesters sem_own
+      WHERE sem_own.id = ${table.semesterId}
+        AND (
+          (
+            sem_own.assigned_group IS NOT NULL
+            AND ${table.firstYearGroup} = sem_own.assigned_group
+            AND (
+              ${table.subjectId} IS NULL
+              OR EXISTS (
+                SELECT 1 FROM subjects subj_fy
+                WHERE subj_fy.id = ${table.subjectId}
+                  AND subj_fy.first_year_group = sem_own.assigned_group
+              )
+            )
+          )
+          OR (
+            sem_own.assigned_group IS NULL
+            AND (
+              ${fallbackGroupSql} IS NULL
+              OR (
+                ${table.firstYearGroup} = ${fallbackGroupSql}
+                AND (
+                  ${table.subjectId} IS NULL
+                  OR EXISTS (
+                    SELECT 1 FROM subjects subj_fy
+                    WHERE subj_fy.id = ${table.subjectId}
+                      AND subj_fy.first_year_group = ${fallbackGroupSql}
+                  )
+                )
+              )
+            )
+          )
+        )
+    )
+  )`;
 }
 
 /**
@@ -64,6 +236,7 @@ function buildSyllabusScopeConditions(profile: ProfileRow): SQL[] {
           AND subj_active.is_active = true
       )
     )`,
+    firstYearContentGroupSql(studyMaterials, getStudentFirstYearGroup(profile), profile.semesterId),
   ];
 
   if (profile.branchId) {
@@ -181,6 +354,8 @@ function buildSubjectScopeConditions(profile: ProfileRow): SQL[] {
     );
   }
 
+  conditions.push(firstYearSubjectGroupSql(subjects.id, getStudentFirstYearGroup(profile), profile.semesterId));
+
   return conditions;
 }
 
@@ -252,6 +427,8 @@ function buildContentScopeConditions(
       )`,
     );
   }
+
+  conditions.push(firstYearContentGroupSql(table, getStudentFirstYearGroup(profile), profile.semesterId));
 
   return conditions;
 }
@@ -387,7 +564,11 @@ router.get('/subjects', requireAuth, async (req: AuthRequest, res) => {
       const parsedSemId = Number(rawSemesterId);
       if (Number.isInteger(parsedSemId) && parsedSemId > 0) {
         const [semRow] = await db
-          .select({ id: semesters.id, academicYearId: semesters.academicYearId })
+          .select({
+            id: semesters.id,
+            academicYearId: semesters.academicYearId,
+            assignedGroup: semesters.assignedGroup,
+          })
           .from(semesters)
           .where(and(eq(semesters.id, parsedSemId), eq(semesters.courseId, profile.courseId!)))
           .limit(1);
@@ -399,16 +580,22 @@ router.get('/subjects', requireAuth, async (req: AuthRequest, res) => {
           ...profile,
           semesterId: semRow.id,
           academicYearId: semRow.academicYearId,
+          firstYearGroup:
+            semRow.assignedGroup === 'group_a' || semRow.assignedGroup === 'group_b'
+              ? semRow.assignedGroup
+              : profile.firstYearGroup,
         };
       }
     }
 
+    const studentGroup = getStudentFirstYearGroup(profile);
     const conditions = allCourseSemesters
       ? [
           eq(subjects.isActive, true),
           eq(subjects.universityId, profile.universityId!),
           eq(subjects.courseId, profile.courseId!),
           ...(profile.branchId ? [subjectMatchesBranchSql(subjects.id, profile.branchId)] : []),
+          firstYearSubjectGroupSql(subjects.id, studentGroup),
         ]
       : buildSubjectScopeConditions(effectiveProfile);
 
@@ -440,12 +627,16 @@ router.get('/subjects', requireAuth, async (req: AuthRequest, res) => {
         subjectCategory: subjects.subjectCategory,
         electiveAllBranches: subjects.electiveAllBranches,
         isSharedFirstYear: subjects.isSharedFirstYear,
+        firstYearGroup: subjects.firstYearGroup,
         description: subjects.description,
         semesterLabel: semesters.label,
+        yearLabel: academicYears.label,
+        yearNumber: academicYears.yearNumber,
         courseShortName: courses.shortName,
       })
       .from(subjects)
       .leftJoin(semesters, eq(subjects.semesterId, semesters.id))
+      .leftJoin(academicYears, eq(semesters.academicYearId, academicYears.id))
       .leftJoin(courses, eq(subjects.courseId, courses.id))
       .where(and(...conditions))
       .orderBy(asc(subjects.code));
@@ -462,6 +653,7 @@ router.get('/subjects', requireAuth, async (req: AuthRequest, res) => {
             eq(studyMaterials.publicationStatus, 'published'),
             eq(studyMaterials.universityId, profile.universityId!),
             eq(studyMaterials.courseId, profile.courseId!),
+            firstYearContentGroupSql(studyMaterials, studentGroup),
           ]
         : buildContentScopeConditions(studyMaterials, effectiveProfile)),
       ne(studyMaterials.materialType, 'syllabus'),
@@ -473,6 +665,7 @@ router.get('/subjects', requireAuth, async (req: AuthRequest, res) => {
             eq(importantQuestions.publicationStatus, 'published'),
             eq(importantQuestions.universityId, profile.universityId!),
             eq(importantQuestions.courseId, profile.courseId!),
+            firstYearContentGroupSql(importantQuestions, studentGroup),
           ]
         : buildContentScopeConditions(importantQuestions, effectiveProfile)),
       inArray(importantQuestions.subjectId, subjectIds),
@@ -483,6 +676,7 @@ router.get('/subjects', requireAuth, async (req: AuthRequest, res) => {
             eq(previousYearPapers.publicationStatus, 'published'),
             eq(previousYearPapers.universityId, profile.universityId!),
             eq(previousYearPapers.courseId, profile.courseId!),
+            firstYearContentGroupSql(previousYearPapers, studentGroup),
           ]
         : buildContentScopeConditions(previousYearPapers, effectiveProfile)),
       inArray(previousYearPapers.subjectId, subjectIds),
@@ -560,12 +754,16 @@ router.get('/subjects/:id', requireAuth, async (req: AuthRequest, res) => {
         subjectCategory: subjects.subjectCategory,
         electiveAllBranches: subjects.electiveAllBranches,
         isSharedFirstYear: subjects.isSharedFirstYear,
+        firstYearGroup: subjects.firstYearGroup,
         description: subjects.description,
         semesterLabel: semesters.label,
+        yearLabel: academicYears.label,
+        yearNumber: academicYears.yearNumber,
         courseShortName: courses.shortName,
       })
       .from(subjects)
       .leftJoin(semesters, eq(subjects.semesterId, semesters.id))
+      .leftJoin(academicYears, eq(semesters.academicYearId, academicYears.id))
       .leftJoin(courses, eq(subjects.courseId, courses.id))
       .where(and(eq(subjects.id, id), ...buildSubjectScopeConditions(profile)))
       .limit(1);
@@ -974,6 +1172,7 @@ router.get('/syllabus', requireAuth, async (req: AuthRequest, res) => {
     }
     if (profile.branchId) {
       subjScopeConds.push(subjectMatchesBranchSql(subjects.id, profile.branchId));
+      subjScopeConds.push(firstYearSubjectGroupSql(subjects.id, getStudentFirstYearGroup(profile)));
     } else {
       subjScopeConds.push(
         sql`(
@@ -986,6 +1185,7 @@ router.get('/syllabus', requireAuth, async (req: AuthRequest, res) => {
           OR (${subjects.subjectCategory} = 'elective' AND ${subjects.electiveAllBranches} = true)
         )`,
       );
+      subjScopeConds.push(firstYearSubjectGroupSql(subjects.id, getStudentFirstYearGroup(profile)));
     }
 
     const eligibleSubjects = await db
@@ -996,6 +1196,7 @@ router.get('/syllabus', requireAuth, async (req: AuthRequest, res) => {
         semesterId: subjects.semesterId,
         subjectCategory: subjects.subjectCategory,
         isSharedFirstYear: subjects.isSharedFirstYear,
+        firstYearGroup: subjects.firstYearGroup,
         electiveAllBranches: subjects.electiveAllBranches,
       })
       .from(subjects)
@@ -1013,6 +1214,7 @@ router.get('/syllabus', requireAuth, async (req: AuthRequest, res) => {
       academicYearId: sql<number | null>`COALESCE(${studyMaterials.academicYearId}, ${semesters.academicYearId})`,
       semesterId: studyMaterials.semesterId,
       subjectId: studyMaterials.subjectId,
+      firstYearGroup: studyMaterials.firstYearGroup,
       unitId: studyMaterials.unitId,
       topicId: studyMaterials.topicId,
       examinationTypeId: studyMaterials.examinationTypeId,
@@ -1040,6 +1242,7 @@ router.get('/syllabus', requireAuth, async (req: AuthRequest, res) => {
     };
 
     const syllabusConds: SQL[] = buildSyllabusScopeConditions(profile);
+    const studentGroup = getStudentFirstYearGroup(profile);
 
     // Default and 'year' mode: NEVER mix syllabus across academic years!
     // Return ONE official combined AKTU syllabus PDF for the student's academic year & branch,
@@ -1069,9 +1272,12 @@ router.get('/syllabus', requireAuth, async (req: AuthRequest, res) => {
       .where(and(...syllabusConds))
       .orderBy(
         sql`CASE WHEN ${studyMaterials.semesterId} IS NULL AND ${studyMaterials.subjectId} IS NULL THEN 0 ELSE 1 END`,
-        profile.branchId
-          ? sql`CASE WHEN ${studyMaterials.branchId} = ${profile.branchId} THEN 0 ELSE 1 END`
-          : sql`0`,
+        ...(studentGroup
+          ? [sql`CASE WHEN ${studyMaterials.firstYearGroup} = ${studentGroup} THEN 0 ELSE 1 END`]
+          : []),
+        ...(profile.branchId
+          ? [sql`CASE WHEN ${studyMaterials.branchId} = ${profile.branchId} THEN 0 ELSE 1 END`]
+          : []),
         desc(studyMaterials.updatedAt),
         desc(studyMaterials.publishedAt),
         desc(studyMaterials.createdAt),
@@ -1145,6 +1351,7 @@ router.get('/materials', requireAuth, async (req: AuthRequest, res) => {
           WHERE subj_active.id = ${studyMaterials.subjectId}
             AND subj_active.is_active = true
         )`,
+        firstYearContentGroupSql(studyMaterials, getStudentFirstYearGroup(profile)),
       ];
       if (profile.branchId) {
         conditions.push(
@@ -1164,7 +1371,11 @@ router.get('/materials', requireAuth, async (req: AuthRequest, res) => {
         return;
       }
       const [semRow] = await db
-        .select({ id: semesters.id, academicYearId: semesters.academicYearId })
+        .select({
+          id: semesters.id,
+          academicYearId: semesters.academicYearId,
+          assignedGroup: semesters.assignedGroup,
+        })
         .from(semesters)
         .where(and(eq(semesters.id, parsedSemId), eq(semesters.courseId, profile.courseId!)))
         .limit(1);
@@ -1176,6 +1387,10 @@ router.get('/materials', requireAuth, async (req: AuthRequest, res) => {
         ...profile,
         semesterId: semRow.id,
         academicYearId: semRow.academicYearId,
+        firstYearGroup:
+          semRow.assignedGroup === 'group_a' || semRow.assignedGroup === 'group_b'
+            ? semRow.assignedGroup
+            : profile.firstYearGroup,
       });
     } else {
       conditions = buildContentScopeConditions(studyMaterials, profile);
@@ -1235,6 +1450,7 @@ router.get('/materials', requireAuth, async (req: AuthRequest, res) => {
           branchId: studyMaterials.branchId,
           semesterId: studyMaterials.semesterId,
           subjectId: studyMaterials.subjectId,
+          firstYearGroup: studyMaterials.firstYearGroup,
           unitId: studyMaterials.unitId,
           topicId: studyMaterials.topicId,
           examinationTypeId: studyMaterials.examinationTypeId,
@@ -1257,6 +1473,7 @@ router.get('/materials', requireAuth, async (req: AuthRequest, res) => {
           examTypeName: examinationTypes.name,
           semesterLabel: semesters.label,
           yearLabel: academicYears.label,
+          yearNumber: academicYears.yearNumber,
           courseShortName: courses.shortName,
           branchShortName: branches.shortName,
         })
@@ -1322,6 +1539,7 @@ router.get('/materials/:id', requireAuth, async (req: AuthRequest, res) => {
         academicYearId: sql<number | null>`COALESCE(${studyMaterials.academicYearId}, ${semesters.academicYearId})`,
         semesterId: studyMaterials.semesterId,
         subjectId: studyMaterials.subjectId,
+        firstYearGroup: studyMaterials.firstYearGroup,
         unitId: studyMaterials.unitId,
         topicId: studyMaterials.topicId,
         examinationTypeId: studyMaterials.examinationTypeId,
@@ -1476,6 +1694,7 @@ router.get('/questions', requireAuth, async (req: AuthRequest, res) => {
         branchId: importantQuestions.branchId,
         semesterId: importantQuestions.semesterId,
         subjectId: importantQuestions.subjectId,
+        firstYearGroup: importantQuestions.firstYearGroup,
         unitId: importantQuestions.unitId,
         examinationTypeId: importantQuestions.examinationTypeId,
         questionText: importantQuestions.questionText,
@@ -1489,9 +1708,13 @@ router.get('/questions', requireAuth, async (req: AuthRequest, res) => {
         unitNumber: units.unitNumber,
         unitTitle: units.title,
         examTypeName: examinationTypes.name,
+        semesterLabel: semesters.label,
+        yearNumber: academicYears.yearNumber,
       })
       .from(importantQuestions)
       .leftJoin(subjects, eq(importantQuestions.subjectId, subjects.id))
+      .leftJoin(semesters, eq(importantQuestions.semesterId, semesters.id))
+      .leftJoin(academicYears, eq(semesters.academicYearId, academicYears.id))
       .leftJoin(units, eq(importantQuestions.unitId, units.id))
       .leftJoin(examinationTypes, eq(importantQuestions.examinationTypeId, examinationTypes.id))
       .where(and(...conditions))
@@ -1559,6 +1782,7 @@ router.get('/pyqs', requireAuth, async (req: AuthRequest, res) => {
           WHERE subj_active.id = ${previousYearPapers.subjectId}
             AND subj_active.is_active = true
         )`,
+        firstYearContentGroupSql(previousYearPapers, getStudentFirstYearGroup(profile)),
       ];
       if (profile.branchId) {
         conditions.push(
@@ -1578,7 +1802,11 @@ router.get('/pyqs', requireAuth, async (req: AuthRequest, res) => {
         return;
       }
       const [semRow] = await db
-        .select({ id: semesters.id, academicYearId: semesters.academicYearId })
+        .select({
+          id: semesters.id,
+          academicYearId: semesters.academicYearId,
+          assignedGroup: semesters.assignedGroup,
+        })
         .from(semesters)
         .where(and(eq(semesters.id, parsedSemId), eq(semesters.courseId, profile.courseId!)))
         .limit(1);
@@ -1590,6 +1818,10 @@ router.get('/pyqs', requireAuth, async (req: AuthRequest, res) => {
         ...profile,
         semesterId: semRow.id,
         academicYearId: semRow.academicYearId,
+        firstYearGroup:
+          semRow.assignedGroup === 'group_a' || semRow.assignedGroup === 'group_b'
+            ? semRow.assignedGroup
+            : profile.firstYearGroup,
       });
     } else {
       conditions = buildContentScopeConditions(previousYearPapers, profile);
@@ -1635,6 +1867,7 @@ router.get('/pyqs', requireAuth, async (req: AuthRequest, res) => {
         branchId: previousYearPapers.branchId,
         semesterId: previousYearPapers.semesterId,
         subjectId: previousYearPapers.subjectId,
+        firstYearGroup: previousYearPapers.firstYearGroup,
         examinationTypeId: previousYearPapers.examinationTypeId,
         examYear: previousYearPapers.examYear,
         academicSession: previousYearPapers.academicSession,
@@ -1649,11 +1882,13 @@ router.get('/pyqs', requireAuth, async (req: AuthRequest, res) => {
         examTypeName: examinationTypes.name,
         examTypeCode: examinationTypes.code,
         semesterLabel: semesters.label,
+        yearNumber: academicYears.yearNumber,
       })
       .from(previousYearPapers)
       .leftJoin(subjects, eq(previousYearPapers.subjectId, subjects.id))
       .leftJoin(examinationTypes, eq(previousYearPapers.examinationTypeId, examinationTypes.id))
       .leftJoin(semesters, eq(previousYearPapers.semesterId, semesters.id))
+      .leftJoin(academicYears, eq(semesters.academicYearId, academicYears.id))
       .where(and(...conditions))
       .orderBy(desc(previousYearPapers.examYear), desc(previousYearPapers.createdAt))
       .limit(100);
@@ -2122,26 +2357,87 @@ router.get('/search', requireAuth, async (req: AuthRequest, res) => {
 router.get('/team', async (_req, res) => {
   try {
     res.set('Cache-Control', 'no-store');
-    const rows = await db
-      .select({
-        id: teamMembers.id,
-        name: teamMembers.name,
-        role: teamMembers.role,
-        contribution: teamMembers.contribution,
-        memberGroup: teamMembers.memberGroup,
-        avatarUrl: teamMembers.avatarUrl,
-        socialUrl: teamMembers.socialUrl,
-        displayOrder: teamMembers.displayOrder,
-        isActive: teamMembers.isActive,
+    const [rows, adminProfiles] = await Promise.all([
+      db
+        .select({
+          id: teamMembers.id,
+          name: teamMembers.name,
+          role: teamMembers.role,
+          contribution: teamMembers.contribution,
+          memberGroup: teamMembers.memberGroup,
+          avatarUrl: teamMembers.avatarUrl,
+          socialUrl: teamMembers.socialUrl,
+          displayOrder: teamMembers.displayOrder,
+          isActive: teamMembers.isActive,
+        })
+        .from(teamMembers)
+        .where(eq(teamMembers.isActive, true))
+        .orderBy(
+          sql`CASE ${teamMembers.memberGroup} WHEN 'founder' THEN 0 WHEN 'team' THEN 1 ELSE 2 END`,
+          asc(teamMembers.displayOrder),
+          asc(teamMembers.id),
+        ),
+      db
+        .select({
+          id: profiles.id,
+          fullName: profiles.fullName,
+          email: profiles.email,
+          avatarUrl: profiles.avatarUrl,
+          role: profiles.role,
+          accountStatus: profiles.accountStatus,
+        })
+        .from(profiles)
+        .where(
+          and(
+            inArray(profiles.role, [...ALL_ADMIN_ROLES]),
+            eq(profiles.accountStatus, 'active'),
+          ),
+        ),
+    ]);
+
+    const founderMemberRow = rows.find((r) => r.memberGroup === 'founder') ?? null;
+
+    // Normalize public member rows: only the single original founder row carries Founder identity
+    const normalizedMembers = rows.map((r) => {
+      const isCanonicalFounder = founderMemberRow !== null && r.id === founderMemberRow.id;
+      if (isCanonicalFounder) {
+        return {
+          ...r,
+          role: FOUNDER_TITLE,
+          isFounder: true,
+        };
+      }
+      return {
+        ...r,
+        memberGroup: r.memberGroup === 'founder' ? 'team' : r.memberGroup,
+        role: /\bfounder\b/i.test(r.role) ? 'Team Member' : r.role,
+        isFounder: false,
+      };
+    });
+
+    // Public team hierarchy badges ONLY — zero emails, permissions, system access, or controls exposed
+    const adminTeam = adminProfiles
+      .map((p) => {
+        const founder = isFounderAccount(p);
+        const canonical = founder ? 'super_admin' : normalizeRole(p.role);
+        const roleLabel = getRoleDisplayLabel(canonical);
+        const fallbackAvatar =
+          founder && founderMemberRow?.avatarUrl ? founderMemberRow.avatarUrl : p.avatarUrl;
+        return {
+          id: p.id,
+          name: founder && founderMemberRow?.name ? founderMemberRow.name : p.fullName,
+          avatarUrl: fallbackAvatar || null,
+          role: canonical,
+          roleLabel,
+          isFounder: founder,
+          title: founder ? FOUNDER_TITLE : roleLabel,
+          _level: founder ? -1 : getAdminLevel(canonical),
+        };
       })
-      .from(teamMembers)
-      .where(eq(teamMembers.isActive, true))
-      .orderBy(
-        sql`CASE ${teamMembers.memberGroup} WHEN 'founder' THEN 0 WHEN 'team' THEN 1 ELSE 2 END`,
-        asc(teamMembers.displayOrder),
-        asc(teamMembers.id),
-      );
-    res.json({ members: rows });
+      .sort((a, b) => a._level - b._level || a.id - b.id)
+      .map(({ _level: _ignored, ...rest }) => rest);
+
+    res.json({ members: normalizedMembers, adminTeam });
   } catch (error) {
     console.error('Public team fetch error:', error);
     res.status(500).json({ error: 'Unable to load team members.' });

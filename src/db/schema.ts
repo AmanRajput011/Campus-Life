@@ -116,11 +116,16 @@ export const semesters = pgTable(
       .notNull(),
     semesterNumber: integer('semester_number').notNull(),
     label: text('label').notNull(), // e.g., "Semester 1"
+    assignedGroup: text('assigned_group'), // 'group_a' | 'group_b' | null (Admin-configured group mapping)
     createdAt: timestamp('created_at').defaultNow().notNull(),
   },
   (table) => [
     uniqueIndex('semesters_course_num_idx').on(table.courseId, table.semesterNumber),
     check('semesters_num_check', sql`${table.semesterNumber} > 0 AND ${table.semesterNumber} <= 20`),
+    check(
+      'semesters_assigned_group_check',
+      sql`${table.assignedGroup} IS NULL OR ${table.assignedGroup} IN ('group_a', 'group_b')`,
+    ),
   ],
 );
 
@@ -160,6 +165,7 @@ export const subjects = pgTable(
     subjectCategory: text('subject_category').notNull().default('branch'), // 'branch' | 'common' | 'elective'
     electiveAllBranches: boolean('elective_all_branches').notNull().default(false),
     isSharedFirstYear: boolean('is_shared_first_year').notNull().default(false),
+    firstYearGroup: text('first_year_group').notNull().default('common'), // 'common' | 'group_a' | 'group_b' (applies only to 1st-year subjects)
     description: text('description').default(''),
     isActive: boolean('is_active').notNull().default(true),
     createdAt: timestamp('created_at').defaultNow().notNull(),
@@ -170,6 +176,10 @@ export const subjects = pgTable(
       table.courseId,
       table.semesterId,
       table.code,
+    ),
+    check(
+      'subjects_first_year_group_check',
+      sql`${table.firstYearGroup} IN ('common', 'group_a', 'group_b')`,
     ),
   ],
 );
@@ -243,6 +253,7 @@ export const profiles = pgTable(
     appointedById: integer('appointed_by_id'),
     appointedAt: timestamp('appointed_at'),
     lastActiveAt: timestamp('last_active_at'),
+    activityViewClearedAt: timestamp('activity_view_cleared_at'),
     tokenVersion: integer('token_version').notNull().default(0),
     emailVerified: boolean('email_verified').notNull().default(false),
     onboardingCompleted: boolean('onboarding_completed').notNull().default(false),
@@ -256,6 +267,7 @@ export const profiles = pgTable(
       onDelete: 'set null',
     }),
     semesterId: integer('semester_id').references(() => semesters.id, { onDelete: 'set null' }),
+    firstYearGroup: text('first_year_group'), // 'group_a' | 'group_b' | null (used only for 1st-year students)
     academicSession: text('academic_session').default('2025-26'),
     notificationPrefs: jsonb('notification_prefs')
       .$type<{
@@ -313,6 +325,10 @@ export const profiles = pgTable(
     ),
     check('profiles_auth_provider_check', sql`${table.authProvider} IN ('email', 'google')`),
     check('profiles_token_version_check', sql`${table.tokenVersion} >= 0`),
+    check(
+      'profiles_first_year_group_check',
+      sql`${table.firstYearGroup} IS NULL OR ${table.firstYearGroup} IN ('group_a', 'group_b')`,
+    ),
   ],
 );
 
@@ -495,6 +511,7 @@ export const studyMaterials = pgTable(
     }),
     semesterId: integer('semester_id').references(() => semesters.id, { onDelete: 'cascade' }),
     subjectId: integer('subject_id').references(() => subjects.id, { onDelete: 'cascade' }),
+    firstYearGroup: text('first_year_group').notNull().default('common'), // 'common' | 'group_a' | 'group_b' (applies only to 1st-year materials)
     unitId: integer('unit_id').references(() => units.id, { onDelete: 'set null' }),
     topicId: integer('topic_id').references(() => topics.id, { onDelete: 'set null' }),
     examinationTypeId: integer('examination_type_id').references(() => examinationTypes.id, {
@@ -543,6 +560,10 @@ export const studyMaterials = pgTable(
       'study_materials_status_check',
       sql`${table.publicationStatus} IN ('draft', 'pending_review', 'pending_approval', 'approved', 'published', 'rejected', 'archived')`,
     ),
+    check(
+      'study_materials_first_year_group_check',
+      sql`${table.firstYearGroup} IN ('common', 'group_a', 'group_b')`,
+    ),
   ],
 );
 
@@ -563,6 +584,7 @@ export const importantQuestions = pgTable(
     subjectId: integer('subject_id')
       .references(() => subjects.id, { onDelete: 'cascade' })
       .notNull(),
+    firstYearGroup: text('first_year_group').notNull().default('common'), // 'common' | 'group_a' | 'group_b' (applies only to 1st-year questions)
     unitId: integer('unit_id').references(() => units.id, { onDelete: 'set null' }),
     examinationTypeId: integer('examination_type_id').references(() => examinationTypes.id, {
       onDelete: 'set null',
@@ -588,6 +610,10 @@ export const importantQuestions = pgTable(
     check(
       'important_questions_status_check',
       sql`${table.publicationStatus} IN ('draft', 'pending_review', 'pending_approval', 'approved', 'published', 'rejected', 'archived')`,
+    ),
+    check(
+      'important_questions_first_year_group_check',
+      sql`${table.firstYearGroup} IN ('common', 'group_a', 'group_b')`,
     ),
   ],
 );
@@ -624,6 +650,7 @@ export const previousYearPapers = pgTable(
     subjectId: integer('subject_id')
       .references(() => subjects.id, { onDelete: 'cascade' })
       .notNull(),
+    firstYearGroup: text('first_year_group').notNull().default('common'), // 'common' | 'group_a' | 'group_b' (applies only to 1st-year PYQs)
     examinationTypeId: integer('examination_type_id').references(() => examinationTypes.id, {
       onDelete: 'set null',
     }),
@@ -646,6 +673,10 @@ export const previousYearPapers = pgTable(
     check(
       'pyqs_status_check',
       sql`${table.publicationStatus} IN ('draft', 'pending_review', 'pending_approval', 'approved', 'published', 'rejected', 'archived')`,
+    ),
+    check(
+      'pyqs_first_year_group_check',
+      sql`${table.firstYearGroup} IN ('common', 'group_a', 'group_b')`,
     ),
   ],
 );
@@ -956,3 +987,22 @@ export const storedAvatars = pgTable('stored_avatars', {
   sizeBytes: integer('size_bytes').notNull().default(0),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
+
+export const storedFiles = pgTable('stored_files', {
+  filename: text('filename').primaryKey(),
+  mimeType: text('mime_type').notNull(),
+  dataBase64: text('data_base64').notNull(),
+  sizeBytes: integer('size_bytes').notNull().default(0),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const revokedSessions = pgTable(
+  'revoked_sessions',
+  {
+    jti: text('jti').primaryKey(),
+    expiresAt: timestamp('expires_at').notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [index('revoked_sessions_expires_at_idx').on(table.expiresAt)],
+);
+
